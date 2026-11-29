@@ -17,6 +17,7 @@ venv/
 node_modules/
 web/dist/
 data/processed/
+data/full_site_simulation/
 !.env.example
 
 # OS / 편집기

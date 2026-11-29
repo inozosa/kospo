@@ -171,7 +171,8 @@ def score(predicted, actual):
             "wape_accuracy_percent": round(100 * (1 - float(np.abs(error).sum()) / total), 2) if total else None}
 
 
-def train(path=ARCHIVE, output=MODEL, report=REPORT, history=None):
+def train(path=ARCHIVE, output=MODEL, report=REPORT, history=None,
+          source="https://github.com/wkqhd5095/kspo-parking-logger"):
     raw = pd.read_csv(path, encoding="utf-8-sig")
     timestamps = pd.to_datetime(raw["observed_at"], format="mixed", utc=True).dt.tz_convert(KST)
     grid = pd.date_range(timestamps.min().ceil(STEP), timestamps.max().floor(STEP), freq=STEP)
@@ -207,7 +208,7 @@ def train(path=ARCHIVE, output=MODEL, report=REPORT, history=None):
         all_x, all_y = cases(series, actuals, days, h, calendar, by_day=by_day)
         final_models[h] = fit_models(all_x, all_y)
         details[str(h)]["serving_training_pairs"] = len(all_y)
-    results = {"source": "https://github.com/wkqhd5095/kspo-parking-logger", "raw_observations": len(raw),
+    results = {"source": source, "raw_observations": len(raw),
                "grid_minutes": 5, "max_observation_age_minutes": 8, "target_tolerance_minutes": 2,
                "serving_fit": {"raw_start": timestamps.min().date().isoformat(), "raw_end": timestamps.max().date().isoformat(),
                                "dense_days": len(days), "historical_profile_days": len(history.dates) if historical is not None else 0},

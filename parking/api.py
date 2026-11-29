@@ -12,19 +12,23 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .aggregate import AggregateForecast, CAPACITY
 from .benchmark import OFFICIAL_URL, capture, official_outlook, paired_scores
-from .data import (DEFAULT_YEAR, MAIN_GATES, RAW, ROOT, TARGETS, congestion_summary, default_parking_path,
+from .data import (DEFAULT_YEAR, MAIN_GATES, PROCESSED, RAW, ROOT, TARGETS, congestion_summary, default_parking_path,
                    demo_history, history_cache_key, kst, load_history)
 from .evidence import evidence
+from .egress import ExitSettings, compare_exit_guidance
+from .full_site import DEFAULT_FOLDER, MANIFEST, Exercise
 from .model import GROUPS, HORIZONS, MODEL_NAMES, TARGET_NAMES, Context, Engine, load_engine
 from .nowcast import short_term
 from .operations import Plan, lane_defaults, recommend, simulate
+from .practice import PRACTICE_FILE, run_practice
 from .sources import SEOUL, live_count, setting
+from .staff_data import MAX_UPLOAD, DailyStaff, StaffData, StaffEvent, with_staff_events
 from .storage import ParkingStore
 from .weather import LATEST, WeatherBook, collect
 
@@ -35,49 +39,85 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app):
-    raw = Path(setting("PARKING_CSV") or default_parking_path())
-    year = int(setting("PARKING_YEAR") or DEFAULT_YEAR)
-    if not raw.exists() and setting("PARKING_CSV"):
+    exercise_path = setting("PARKING_EXERCISE_DIR")
+    exercise = Exercise(Path(exercise_path)) if exercise_path else None
+    app.state.exercise = exercise
+    raw = exercise.raw / "parking" if exercise else Path(setting("PARKING_CSV") or default_parking_path())
+    year = exercise.now.year if exercise else int(setting("PARKING_YEAR") or DEFAULT_YEAR)
+    if not raw.exists() and (exercise or setting("PARKING_CSV")):
         raise FileNotFoundError(raw)
-    data_root = Path(setting("PARKING_CONTEXT_DIR") or RAW)
+    data_root = exercise.raw if exercise else Path(setting("PARKING_CONTEXT_DIR") or RAW)
+    cache_dir = exercise.models if exercise else PROCESSED
+    staff = StaffData(exercise.folder / "staff" if exercise else Path(setting("PARKING_STAFF_DATA_DIR") or data_root / "staff_updates"))
+    app.state.staff = staff
+    app.state.staff_lock = asyncio.Lock()
+    app.state.training_task = None
+    app.state.history_path = raw
+    app.state.history_year = year
+    app.state.cache_dir = cache_dir
     context = Context(data_root)
-    if raw.exists():
-        history = load_history(raw, year)
-        if setting("PARKING_REQUIRE_FULL_YEAR") == "1" and not history.counts.get("full_year"):
+    if raw.exists() or staff.paths:
+        history = load_history(raw, year, cache_dir=cache_dir, additions=staff.paths)
+        if not exercise and setting("PARKING_REQUIRE_FULL_YEAR") == "1" and not history.counts.get("full_year"):
             raise ValueError(f"{year}년 전체 날짜가 확인된 입출차 원본이 필요합니다.")
-        engine = load_engine(history, history_cache_key(raw, year), context, log=log.info)
+        source = history_cache_key(raw, year, staff.paths)
+        engine = load_engine(history, source, context, cache_dir=cache_dir, log=log.info)
     else:
+        source = "demo"
         engine = Engine(demo_history(), context, log=log.info)
-    app.state.engine = engine
-    app.state.store = ParkingStore(setting("PARKING_DATABASE_URL"))
-    app.state.store.initialize(engine.history, history_cache_key(raw, year) if raw.exists() else "demo")
-    app.state.aggregate = AggregateForecast()
+    app.state.engine = with_staff_events(engine, staff.state["events"])
+    app.state.store = exercise if exercise else ParkingStore(setting("PARKING_DATABASE_URL"))
+    app.state.store.initialize(engine.history, source)
+    app.state.aggregate = AggregateForecast(cache_dir / "aggregate.pkl") if exercise else AggregateForecast()
     quality = (raw if raw.is_dir() else raw.parent) / "quality.json"
     app.state.quality = json.loads(quality.read_text(encoding="utf-8")) if quality.is_file() else None
     market = app.state.quality and app.state.quality.get("source") == "market"
-    app.state.gate_totals = engine.history.counts.get("gate_throughput", {}) if market else {}
+    app.state.gate_totals = engine.history.counts.get("gate_throughput", {}) if market or exercise else {}
     app.state.congestion = congestion_summary(data_root)
-    app.state.evidence = evidence(data_root)
+    app.state.evidence = evidence(data_root, year)
+    if exercise:
+        app.state.evidence.update(facilities=exercise.info["facilities"], facility_source=None)
     app.state.factors = factor_tables(engine)
     app.state.exit_offset = exit_offset(engine)
-    refresh = asyncio.create_task(refresh_sources(app, data_root))
+    refresh = asyncio.create_task(refresh_sources(app, data_root)) if not exercise else None
+    pending = staff.state["job"]
+    if pending and pending["state"] == "training":
+        app.state.training_task = asyncio.create_task(refresh_staff_history(app, pending))
     try:
         yield
     finally:
-        refresh.cancel()
-        with suppress(asyncio.CancelledError):
-            await refresh
+        if refresh:
+            refresh.cancel()
+            with suppress(asyncio.CancelledError):
+                await refresh
+        if app.state.training_task:
+            app.state.training_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await app.state.training_task
 
 
 app = FastAPI(title="올림픽공원 주차운영", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def check_exercise_folder(request, call_next):
+    exercise = getattr(app.state, "exercise", None)
+    if exercise and request.url.path.startswith("/api/") and not (exercise.folder / MANIFEST).is_file():
+        return JSONResponse({"detail": "연습 데이터 폴더가 이동되었거나 삭제되었습니다."}, status_code=410)
+    return await call_next(request)
+
+
+def current_time():
+    exercise = app.state.exercise
+    return exercise.now if exercise else datetime.now(SEOUL)
+
+
 def today():
-    return datetime.now(SEOUL).date()
+    return current_time().date()
 
 
 def issued_at(day):
-    now = kst(datetime.now(SEOUL))
+    now = kst(current_time())
     return kst(day) if day < now.date() else now.floor("15min")
 
 
@@ -124,7 +164,7 @@ def summarize(frame, capacity=None):
         busy = spans(percent, BUSY)
         full = spans(percent, FULL)
         result.update({"capacity": capacity, "peak_percent": round(float(percent.max()), 1),
-                       "busy_windows": busy, "full_at": full[0]["start"] if full else None})
+                       "busy_windows": busy, "full_windows": full, "full_at": full[0]["start"] if full else None})
     return result
 
 
@@ -134,7 +174,10 @@ def status():
     history = engine.history
     events = engine.context.events
     lanes = history.counts.get("lanes", {})
+    exercise = app.state.exercise
     return {"today": today().isoformat(), "demo": history.demo, "gates": engine.gates,
+            "exercise": {"name": exercise.info["name"], "now": exercise.now.isoformat()} if exercise else None,
+            "exercise_available": (DEFAULT_FOLDER / MANIFEST).is_file(),
             "main_gates": [gate for gate in MAIN_GATES if gate in engine.gates],
             "history": {key: value for key, value in history.counts.items() if key not in ("lanes", "gate_throughput")},
             "lanes": lanes, "gate_throughput": history.counts.get("gate_throughput", {}),
@@ -148,14 +191,113 @@ def status():
             "validation_dates": [day.isoformat() for day in engine.validation_days],
             "congestion": app.state.congestion,
             "events": events.summary(), "holidays": len(engine.context.holidays),
-            "weather": engine.context.weather.summary(), "database": "PostgreSQL" if app.state.store.dsn else "파일",
+            "weather": engine.context.weather.summary(),
+            "database": "연습 전용 폴더" if exercise else "PostgreSQL" if app.state.store.dsn else "파일",
             "features": [{"name": name, "group": GROUPS[name]} for name in engine.features],
             "selected": {target: MODEL_NAMES[method] for target, method in engine.selected.items()},
             "recommended": {target: MODEL_NAMES[method] for target, method in engine.recommended.items()},
             "recommended_by_horizon": {str(h): {t: MODEL_NAMES[m] for t, m in methods.items()}
                                        for h, methods in engine.recommended_by_horizon.items()},
             "public_events": len(engine.context.public_schedule), "exit_offset_minutes": app.state.exit_offset,
-            "quality": app.state.quality}
+            "quality": app.state.quality, "data_revision": app.state.staff.state["revision"],
+            "practice_available": (exercise.raw / "practice.json" if exercise else PRACTICE_FILE).is_file()}
+
+
+def prepare_staff_history(app, paths):
+    raw, year = app.state.history_path, app.state.history_year
+    cache_dir = app.state.cache_dir
+    history = load_history(raw, year, cache_dir=cache_dir, additions=paths)
+    source = history_cache_key(raw, year, paths)
+    engine = load_engine(history, source, app.state.engine.context, cache_dir=cache_dir, log=log.info)
+    store = app.state.store
+    if store.dsn:
+        store = ParkingStore(store.dsn)
+        store.initialize(history, source)
+    return engine, store, factor_tables(engine), exit_offset(engine)
+
+
+async def refresh_staff_history(app, job):
+    staff = app.state.staff
+    try:
+        paths = [*staff.paths, staff.folder / job["file"]]
+        engine, store, factors, offset = await asyncio.to_thread(prepare_staff_history, app, paths)
+        async with app.state.staff_lock:
+            updated = with_staff_events(engine, staff.state["events"])
+            updated.context.weather = app.state.engine.context.weather
+            staff.complete(job)
+            app.state.engine = updated
+            app.state.store = store
+            app.state.gate_totals = engine.history.counts.get("gate_throughput", {})
+            app.state.factors = factors
+            app.state.exit_offset = offset
+    except Exception as exc:
+        log.exception("Staff parking history refresh failed")
+        message = str(exc) if isinstance(exc, ValueError) else "학습을 완료하지 못했습니다. 기존 예측을 사용 중입니다."
+        async with app.state.staff_lock:
+            staff.failed(job, message)
+
+
+@app.get("/api/staff-data")
+def staff_data():
+    return app.state.staff.view()
+
+
+@app.get("/api/exercise/upload-example")
+def exercise_upload_example():
+    exercise = app.state.exercise
+    sample = exercise.raw / "sample-upload.csv" if exercise else None
+    if not sample or not sample.is_file():
+        raise HTTPException(404, "연습용 입출차 예제 파일이 없습니다.")
+    return FileResponse(sample, media_type="text/csv", filename="exercise-parking-upload.csv")
+
+
+@app.get("/api/staff-data/revision")
+def staff_revision():
+    return {"revision": app.state.staff.state["revision"]}
+
+
+@app.put("/api/staff-data/staffing/{day}")
+async def save_daily_staff(day: date, settings: DailyStaff):
+    async with app.state.staff_lock:
+        staff = app.state.staff
+        staff.set_staff(day, settings.staff)
+    return {"day": day.isoformat(), "staff": settings.staff, "revision": staff.state["revision"]}
+
+
+@app.post("/api/staff-data/events", status_code=201)
+async def add_staff_event(event: StaffEvent):
+    async with app.state.staff_lock:
+        staff = app.state.staff
+        try:
+            row = staff.add_event(event, current_time())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        app.state.engine = with_staff_events(app.state.engine, staff.state["events"])
+    return {"event": row, "revision": staff.state["revision"]}
+
+
+@app.post("/api/staff-data/history", status_code=202)
+async def add_staff_history(request: Request):
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "text/csv":
+        raise HTTPException(415, "입출차 기록을 CSV 파일로 올려 주세요.")
+    content = bytearray()
+    async for block in request.stream():
+        if len(content) + len(block) > MAX_UPLOAD:
+            raise HTTPException(413, "한 파일은 32MB까지 올릴 수 있습니다. 날짜별로 나눠 주세요.")
+        content.extend(block)
+    async with app.state.staff_lock:
+        task = app.state.training_task
+        if task and not task.done():
+            raise HTTPException(409, "자료를 학습 중입니다. 완료 뒤 다음 파일을 올려 주세요.")
+        staff = app.state.staff
+        engine = app.state.engine
+        known = set() if engine.history.demo else engine.day_set
+        try:
+            job = await asyncio.to_thread(staff.stage_history, bytes(content), known, current_time())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        app.state.training_task = asyncio.create_task(refresh_staff_history(app, job))
+    return {"job": job}
 
 
 @lru_cache(maxsize=2)
@@ -169,6 +311,12 @@ def cached_live(minute):
 
 
 def collect_live(store, minute):
+    if isinstance(store, Exercise):
+        snapshots = store.recent_live(minute)
+        if snapshots:
+            at, count = snapshots[-1]
+            return {"available": True, "total": count, "fetched_at": at.isoformat(), "simulated": True}
+        return {"available": False, "total": None, "simulated": True}
     result = dict(cached_live(minute))
     if result["available"]:
         store.record_live(minute, datetime.fromisoformat(result["fetched_at"]), result["total"])
@@ -206,12 +354,12 @@ async def refresh_sources(app, root):
 
 @app.get("/api/live")
 def live():
-    current = datetime.now(SEOUL)
+    current = current_time()
     result = collect_live(app.state.store, current.replace(second=0, microsecond=0))
     engine = app.state.engine
-    snapshots = app.state.store.recent_live(datetime.now(SEOUL))
+    snapshots = app.state.store.recent_live(current)
     if result.get("available"):
-        now = kst(datetime.now(SEOUL)).floor("15min")
+        now = kst(current).floor("15min")
         frame = engine.forecast(now.date(), 1, issued_at(now.date()))
         main = [gate for gate in MAIN_GATES if gate in engine.gates]
         current_gates = frame[(frame.index == now) & frame["gate"].isin(main)]
@@ -225,14 +373,14 @@ def live():
         first = (current - timedelta(hours=1)).date()
         last = (current + timedelta(hours=2)).date()
         baseline = engine.forecast(first, (last - first).days + 1, kst(current).floor("15min"))
-        result["nowcast"] = short_term(baseline, snapshots, datetime.now(SEOUL))
+        result["nowcast"] = short_term(baseline, snapshots, current)
     result["aggregate_forecast"] = app.state.aggregate.forecast(snapshots, current)
     return result
 
 
 @app.get("/api/parking-benchmark")
 def parking_benchmark(days: int = Query(7, ge=1, le=31)):
-    now = datetime.now(SEOUL)
+    now = current_time()
     store = app.state.store
     rows = store.forecast_comparisons(now - timedelta(days=days), now)
     paired = [row for row in rows if row["official_total"] is not None]
@@ -243,7 +391,9 @@ def parking_benchmark(days: int = Query(7, ge=1, le=31)):
     formatted = [{**row, **{key: kst(row[key]).isoformat() if row[key] else None
                            for key in ("captured_at", "target_at", "observed_at")}} for row in displayed]
     bundle = app.state.aggregate.bundle
-    return {"collecting": bool(store.dsn and bundle), "source": OFFICIAL_URL, "lookback_days": days,
+    simulated = bool(app.state.exercise)
+    return {"collecting": simulated or bool(store.dsn and bundle), "source": None if simulated else OFFICIAL_URL,
+            "simulated": simulated, "lookback_days": days,
             "captured_targets": len(latest_pairs),
             "observed_targets": sum(row["observed"] is not None for row in latest_pairs.values()),
             "scores": paired_scores(paired), "rows": formatted,
@@ -483,9 +633,11 @@ def history(start: date, days: int = Query(7, ge=1, le=366), gate: str = "all",
         writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+        prefix = "exercise-parking" if app.state.exercise else "parking"
         return Response("﻿" + buffer.getvalue(), media_type="text/csv; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="parking-{mode}-{period}-{start}.csv"'})
-    return {"gate": gate, "mode": mode, "period": period, "rows": rows, "available_days": len(days_available)}
+                        headers={"Content-Disposition": f'attachment; filename="{prefix}-{mode}-{period}-{start}.csv"'})
+    return {"gate": gate, "mode": mode, "period": period, "rows": rows, "available_days": len(days_available),
+            "simulated": bool(app.state.exercise)}
 
 
 @app.get("/api/outlook")
@@ -503,7 +655,8 @@ def outlook(start: date | None = None, days: int = Query(14, ge=1, le=31)):
         for gate in main:
             summary = summarize(choose_rows(part, gate), engine.capacity[gate])
             gates.append({"gate": gate, "peak_percent": summary["peak_percent"], "peak_time": summary["peak_time"],
-                          "busy": bool(summary["busy_windows"]), "full_at": summary["full_at"]})
+                          "busy": bool(summary["busy_windows"]), "busy_windows": summary["busy_windows"],
+                          "full_at": summary["full_at"], "full_windows": summary["full_windows"]})
         events = engine.context.events.day_events(day, day, issued_at(start))
         worst = max(gates, key=lambda item: item["peak_percent"]) if gates else None
         result.append({"date": day.isoformat(), "holiday": engine.context.holidays.get(day.isoformat()),
@@ -553,24 +706,80 @@ def simulation(plan: Plan, day: date, slot: int = Query(64, ge=0, le=95),
     return result
 
 
+@app.get("/api/practice")
+def practice(staff: int | None = Query(None, ge=3, le=100)):
+    try:
+        exercise = app.state.exercise
+        return run_practice(exercise.raw / "practice.json" if exercise else PRACTICE_FILE, staff)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "등록된 연습 자료가 없습니다.") from exc
+
+
 @app.get("/api/recommendation")
-def recommendation(day: date | None = None, staff: int = Query(12, ge=3, le=100)):
-    """가장 붐비는 4시간을 기본 가정으로 최적화한 추천 운영안."""
+def recommendation(day: date | None = None, staff: int | None = Query(None, ge=3, le=100)):
+    """혼잡과 공연 시간을 반영해 자동으로 운영 구간과 배치안을 정한다."""
     engine = app.state.engine
     day = day or today()
+    saved_staff = app.state.staff.state.get("staffing", {}).get(day.isoformat())
+    staff_source = "override" if staff is not None else "saved" if saved_staff is not None else "default"
+    staff = staff if staff is not None else saved_staff or 12
     names = [gate for gate in MAIN_GATES if gate in engine.gates]
     if not names:
         raise HTTPException(409, "주요 출입구 이력이 없습니다.")
-    frame = engine.forecast(day, 1, issued_at(day))
-    total = frame[frame["gate"].isin(names)].groupby(level="time")[["entries", "exits"]].sum().sum(axis=1)
-    load = total.rolling(16, min_periods=1).sum().shift(-15).fillna(0)
-    slot = int(np.argmax(load.to_numpy()[:96 - 15]))
-    window, starting, start, end = plan_frame(engine, day, slot, 16, names)
-    venue_gate = planned_venue_gate(engine, day, start, end)
+    issued = issued_at(day)
+    frame = engine.forecast(day, 1, issued)
+    frame = frame[frame["gate"].isin(names)]
+    events = engine.context.events.day_events(day, day, issued)
+    earliest = issued if day == today() else kst(day)
+    start, end, basis = recommendation_window(frame, engine.capacity, events, earliest)
+    slot = int((start - kst(day)) / pd.Timedelta(minutes=15))
+    slots = int((end - start) / pd.Timedelta(minutes=15))
+    window, starting, start, end = plan_frame(engine, day, slot, slots, names)
+    venue_gate = basis["event"]["gate"] if basis["event"] else planned_venue_gate(engine, day, start, end)
     result = recommend(window, starting, names, engine.capacity, engine.history.counts.get("lanes", {}), staff,
                        gate_totals=app.state.gate_totals, venue_gate=venue_gate)
-    return {"start": start.isoformat(), "end": end.isoformat(), "shifts": result["shifts"], "crews": result["crews"], "moves": result["moves"],
-            "comparison": result["comparison"], "gates": result["gates"], "venue_gate": venue_gate}
+    return {**result, "start": start.isoformat(), "end": end.isoformat(), "venue_gate": venue_gate,
+            "basis": basis, "staff": staff, "staff_source": staff_source}
+
+
+def recommendation_window(frame, capacities, events, earliest):
+    """Keep the key crowd period inside the plan, with time to prepare and clear."""
+    hour = pd.Timedelta(hours=1)
+    active = frame.loc[frame.index >= earliest].copy()
+    active["share"] = active["remaining"] / active["gate"].map(capacities)
+    peak = active.iloc[int(active["share"].argmax())]
+    gate, peak_at = peak["gate"], peak.name
+    known_events = [event for event in events if event["start"] and event["end"]
+                    and event.get("time_parsed") is not False and pd.Timestamp(event["end"]) + hour > earliest]
+
+    if peak["share"] >= BUSY / 100:
+        rows = frame.loc[frame["gate"] == gate, "remaining"]
+        crowd = next(window for window in spans(rows / capacities[gate] * 100, BUSY)
+                     if pd.Timestamp(window["start"]) <= peak_at
+                     and (not window["end"] or peak_at < pd.Timestamp(window["end"])))
+        start = pd.Timestamp(crowd["start"])
+        end = pd.Timestamp(crowd["end"]) if crowd["end"] else rows.index[-1] + pd.Timedelta(minutes=15)
+        nearby = [event for event in known_events if event["gate"] == gate
+                  and pd.Timestamp(event["start"]) - 2 * hour <= peak_at <= pd.Timestamp(event["end"]) + 2 * hour]
+        event = min(nearby, key=lambda item: abs(pd.Timestamp(item["start"]) - peak_at), default=None)
+        if event:
+            start = min(start, pd.Timestamp(event["start"]))
+            end = max(end, pd.Timestamp(event["end"]))
+        basis = {"kind": "congestion", "gate": gate, "peak_at": peak_at.isoformat(),
+                 "peak_percent": round(float(peak["share"] * 100), 1), "busy": crowd, "event": event}
+    elif known_events:
+        event = max(known_events, key=lambda item: item["audience"] or 0)
+        start, end = pd.Timestamp(event["start"]), pd.Timestamp(event["end"])
+        basis = {"kind": "event", "gate": event["gate"], "event": event}
+    else:
+        total = active.groupby(level="time")[["entries", "exits"]].sum().sum(axis=1)
+        load = total.rolling(16).sum().shift(-15).dropna()
+        start = load.idxmax() if len(load) else earliest
+        return start, start + 4 * hour, {"kind": "traffic", "gate": None, "event": None}
+
+    start = max(earliest, (start - hour).floor("15min"))
+    end = min(start + 12 * hour, max(start + 2 * hour, (end + hour).ceil("15min")))
+    return start, end, basis
 
 
 @app.get("/api/departure")
@@ -622,6 +831,50 @@ def departure(day: date, slot: int | None = Query(None, ge=0, le=95), gate: str 
             "events": big, "advice": advice,
             "rows": [{"time": stamp.isoformat(), "remaining": int(row["remaining"]), "exits": int(row["exits"]),
                       "entries": int(row["entries"])} for stamp, row in window.iterrows()]}
+
+
+@app.get("/api/egress")
+def egress(day: date | None = None):
+    return egress_plan(day or today(), ExitSettings())
+
+
+@app.post("/api/egress")
+def recalculate_egress(settings: ExitSettings, day: date | None = None):
+    return egress_plan(day or today(), settings)
+
+
+def egress_plan(day, settings):
+    engine = app.state.engine
+    names = [gate for gate in MAIN_GATES if gate in engine.gates]
+    if not names:
+        raise HTTPException(409, "주요 출구 기록이 없습니다.")
+    issued = issued_at(day)
+    cutoff = issued if day == today() else kst(day)
+    forecast = engine.forecast(day, 2, issued)
+    forecast = forecast[forecast["gate"].isin(names)]
+    events = engine.context.events.day_events(day, day, issued)
+    hour = pd.Timedelta(hours=1)
+    event_ends = [kst(event["end"]) for event in events if event.get("end") and event.get("time_parsed") is not False
+                  and (event["audience"] or 0) >= 1000 and kst(event["end"]) + 1.5 * hour > cutoff]
+    if event_ends:
+        start = max(cutoff, min(event_ends).floor("15min") - pd.Timedelta(minutes=45))
+        end = min(start + 12 * hour, max(start + 4 * hour, max(event_ends).ceil("15min") + 1.5 * hour))
+        basis = "공연 종료가 겹치는 시간과 이후 출차 전망"
+    else:
+        eligible = forecast[(forecast.index >= cutoff) & (forecast.index < kst(day + timedelta(days=1)))]
+        peak = eligible.groupby(level=0)["exits"].sum().idxmax() if len(eligible) else cutoff
+        start = max(cutoff, peak - pd.Timedelta(minutes=30))
+        end = start + 4 * hour
+        basis = "예상 출차량이 많은 시간대"
+    within = forecast[(forecast.index >= start) & (forecast.index < end)]
+    lanes = engine.history.counts.get("lanes", {})
+    limits = {}
+    for gate in names:
+        spec = lane_defaults(lanes, gate, app.state.gate_totals)
+        per_lane = spec.get("lane_throughput")
+        limits[gate] = spec.get("gate_exit_capacity") or (spec["exit_lanes"] * per_lane if per_lane else None)
+    return {**compare_exit_guidance(within, limits, settings), "basis": basis,
+            "simulated": bool(app.state.exercise)}
 
 
 if (DIST / "assets").is_dir():

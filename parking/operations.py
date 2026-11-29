@@ -84,7 +84,8 @@ def allocate(workload, minimum, total):
     return staff
 
 
-def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0, entry_limit=None, venue_gate=None):
+def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0, entry_limit=None, venue_gate=None,
+                      busy_destinations=()):
     assigned = arrivals.copy()
     threshold = {gate: floor(capacity * target_percent / 100) for gate, capacity in capacities.items()}
     moved = []
@@ -93,7 +94,7 @@ def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0
         for dest in sorted(projected, key=lambda gate: (
             threshold[gate] - projected[gate], -distance(venue_gate or source, gate), -distance(source, gate)
         ), reverse=True):
-            if source == dest or not excess:
+            if source == dest or dest in busy_destinations or not excess:
                 continue
             count = min(excess, max(0, threshold[dest] - projected[dest]))
             if entry_limit and entry_limit.get(dest):
@@ -137,6 +138,8 @@ def optimize_reroute(gates, start, arrivals, departures, capacity, target_percen
             incoming = [move[a, i, t] for a, j in pairs if j == i]
             if outgoing:
                 solver.Add(sum(outgoing) <= share * arrivals[i, t])
+            if incoming and baseline[i, t] >= target * capacity[i]:
+                solver.Add(sum(incoming) == 0)
             if entry_limit is not None and entry_limit[i] and incoming:
                 solver.Add(arrivals[i, t] - sum(outgoing) + sum(incoming) <= max(entry_limit[i], arrivals[i, t]))
             level = level + arrivals[i, t] - departures[i, t] - sum(outgoing) + sum(incoming)
@@ -154,14 +157,14 @@ def optimize_reroute(gates, start, arrivals, departures, capacity, target_percen
     if solver.Solve() != pywraplp.Solver.OPTIMAL:
         return arrivals.copy(), [], None
     assigned = arrivals.astype(float).copy()
-    moves = defaultdict(int)
+    moves = []
     for (i, j, t), var in move.items():
         value = floor(var.solution_value() + 1e-6)
         if value > 0:
             assigned[i, t] -= value
             assigned[j, t] += value
-            moves[gates[i], gates[j]] += value
-    return assigned.round().astype(int), [{"from": a, "to": b, "vehicles": v} for (a, b), v in moves.items()], peak.solution_value()
+            moves.append({"from": gates[i], "to": gates[j], "vehicles": value, "slot": t})
+    return assigned.round().astype(int), moves, peak.solution_value()
 
 
 def optimize_shifts(gates, workload, minimum, total, shift_slots, per_staff, block=4):
@@ -236,19 +239,18 @@ def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
                                                            limits if any(limits) else None, plan.venue_gate)
         else:
             level = start.astype(float).copy()
-            totals = defaultdict(int)
+            original = start[:, None] + np.cumsum(arrivals - departures, axis=1)
             for t in range(slots):
                 projected = {g: int(level[i] + arrivals[i, t] - departures[i, t]) for i, g in enumerate(gates)}
                 incoming = {g: int(arrivals[i, t]) for i, g in enumerate(gates)}
                 result, moved = transfer_arrivals(incoming, projected, dict(zip(gates, effective)),
                                                   plan.target_percent, plan.divert_share / 100,
-                                                  {g: settings[g].entry_capacity for g in gates}, plan.venue_gate)
+                                                  {g: settings[g].entry_capacity for g in gates}, plan.venue_gate,
+                                                  {g for i, g in enumerate(gates) if original[i, t] >= effective[i] * plan.target_percent / 100})
                 for i, g in enumerate(gates):
                     assigned[i, t] = result[g]
-                for item in moved:
-                    totals[item["from"], item["to"]] += item["vehicles"]
+                moves.extend({**item, "slot": t} for item in moved)
                 level = level + assigned[:, t] - departures[:, t]
-            moves = [{"from": a, "to": b, "vehicles": v} for (a, b), v in totals.items()]
 
     surge = np.zeros_like(arrivals)
     if plan.surge_out and plan.surge_gate in gates:
@@ -294,8 +296,27 @@ def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
     percent = np.where(effective[:, None] > 0, levels / np.maximum(effective[:, None], 1) * 100, np.nan)
     need = np.ceil(demand_work / plan.vehicles_per_staff)
     return {"kind": kind, "work": demand_work, "levels": levels, "backlogs": backlogs, "percent": percent, "staff": staff,
-            "moves": moves, "crews": crews, "shortfall": shortfall, "need": need, "assigned": assigned,
+            "moves": group_moves(moves, stamps), "crews": crews, "shortfall": shortfall, "need": need, "assigned": assigned,
             "peak_bound": peak_bound, "solver": solver_status, "effective": effective}
+
+
+def group_moves(moves, stamps):
+    routes = defaultdict(list)
+    for move in moves:
+        routes[move["from"], move["to"]].append((move["slot"], move["vehicles"]))
+    result = []
+    for (source, target), slots in routes.items():
+        periods = []
+        for slot, count in sorted(slots):
+            start, end = stamps[slot], stamps[slot] + STEP
+            if periods and periods[-1]["end"] == start.isoformat():
+                periods[-1]["end"] = end.isoformat()
+                periods[-1]["vehicles"] += count
+            else:
+                periods.append({"start": start.isoformat(), "end": end.isoformat(), "vehicles": count})
+        result.append({"from": source, "to": target, "vehicles": sum(period["vehicles"] for period in periods),
+                       "windows": periods})
+    return result
 
 
 def summary_metrics(result, plan, gates):

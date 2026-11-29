@@ -7,6 +7,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -166,21 +167,21 @@ def gate_throughput(counter, dates):
 CACHE_VERSION = 5
 
 
-def history_cache_key(path, year):
+def history_cache_key(path, year, additions=()):
     path = Path(path)
     files = sorted(path.iterdir()) if path.is_dir() else [path]
     parts = [f"{CACHE_VERSION}:{year}"] + [f"{item.name}:{item.stat().st_size}:{item.stat().st_mtime_ns}"
-                                          for item in files if item.is_file()]
+                                          for item in [*files, *additions] if item.is_file()]
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
 
 
-def load_history(path, year=DEFAULT_YEAR, cache_dir=PROCESSED):
+def load_history(path, year=DEFAULT_YEAR, cache_dir=PROCESSED, additions=()):
     """입출차 원본을 읽고, 같은 원본이면 data/processed의 캐시를 쓴다."""
-    target = cache_dir / f"history-{history_cache_key(path, year)}.pkl"
+    target = cache_dir / f"history-{history_cache_key(path, year, additions)}.pkl"
     if target.is_file():
         with target.open("rb") as stream:
             return pickle.load(stream)
-    history = read_history(path, year)
+    history = read_history(path, year, additions)
     cache_dir.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(".part")
     with temporary.open("wb") as stream:
@@ -189,18 +190,21 @@ def load_history(path, year=DEFAULT_YEAR, cache_dir=PROCESSED):
     return history
 
 
-def read_history(path, year=DEFAULT_YEAR):
+def read_history(path, year=DEFAULT_YEAR, additions=()):
     path = Path(path)
     counts = Counter()
     arrivals, exits, arrivals_by_cohort, exits_by_cohort = (Counter() for _ in range(4))
     exit_lanes, entry_lanes = Counter(), Counter()
     durations = []
     seen_days = set()
+    added_days = set()
     observed_gates = set()
     first = date(year, 1, 1)
     total_days = (date(year + 1, 1, 1) - first).days
     calendar = {first + timedelta(days=i) for i in range(total_days)}
-    for name, stream in source_files(path):
+    base = ((name, stream, False) for name, stream in source_files(path)) if path.exists() else ()
+    uploads = ((name, stream, True) for addition in additions for name, stream in source_files(addition))
+    for name, stream, uploaded in chain(base, uploads):
         reader = csv.DictReader(stream)
         parse = row_parser(set(reader.fieldnames or []), name)
         source_days = set()
@@ -217,7 +221,7 @@ def read_history(path, year=DEFAULT_YEAR):
             except ValueError:
                 counts["bad_entry"] += 1
                 continue
-            if entry.year != year:
+            if not uploaded and entry.year != year:
                 counts["out_of_year"] += 1
                 continue
             day = entry.date()
@@ -225,6 +229,8 @@ def read_history(path, year=DEFAULT_YEAR):
                 raise ValueError(f"{day}: 입력 파일의 입차 날짜가 겹칩니다. 월별 원본과 일괄 표본을 분리하세요.")
             source_days.add(day)
             counts["year_rows"] += 1
+            if uploaded:
+                counts["additional_rows"] += 1
             entry_gate = gate(ingate)
             observed_gates.add(entry_gate)
             starts = quarter(entry)
@@ -250,6 +256,8 @@ def read_history(path, year=DEFAULT_YEAR):
             arrivals_by_cohort[starts, entry_gate] += 1
             exits_by_cohort[ends, entry_gate] += 1
         seen_days.update(source_days)
+        if uploaded:
+            added_days.update(source_days)
     if not seen_days:
         raise ValueError("올바른 입차 기록이 없습니다.")
     gates = [label for label in GATES if label in observed_gates]
@@ -258,13 +266,13 @@ def read_history(path, year=DEFAULT_YEAR):
     if confirmed.exists():
         frame = pd.read_csv(confirmed, encoding=encoding(confirmed), dtype=str)
         verified = {date.fromisoformat(day) for day in frame["date"]}
-        dates = [day for day in dates if day in verified]
+        dates = [day for day in dates if day in verified or day in added_days]
         coverage = "declared"
-    elif seen_days == calendar:
+    elif calendar <= seen_days:
         coverage = "calendar"
     else:
         day_delta = timedelta(days=1)
-        dates = [day for day in dates if day - day_delta in seen_days and day + day_delta in seen_days]
+        dates = [day for day in dates if day in added_days or (day - day_delta in seen_days and day + day_delta in seen_days)]
         coverage = "interior_only"
     if len(dates) < 4:
         raise ValueError("학습에 쓸 날짜가 4일 미만입니다. 연속 원본이나 검증된 coverage.csv가 필요합니다.")
@@ -297,7 +305,7 @@ def read_history(path, year=DEFAULT_YEAR):
          "gate_throughput": {"exit": gate_throughput(exits, used_days), "entry": gate_throughput(arrivals, used_days)},
          "stay_minutes": {"median": round(float(np.median(minutes)), 1), "p90": round(float(np.percentile(minutes, 90)), 1)},
          "coverage": coverage, "year": year, "calendar_days": total_days,
-         "full_year": set(dates) == calendar,
+         "full_year": calendar <= set(dates),
          "monthly_days": dict(sorted(Counter(day.strftime("%Y-%m") for day in dates).items())),
          "missing_days": [day.isoformat() for day in sorted(calendar - set(dates))]},
     )

@@ -15,14 +15,14 @@ FACILITIES = (
 )
 
 
-def evidence(root=RAW):
+def evidence(root=RAW, year=2025):
     monthly = optional_csv("monthly_parking.csv", ["연도", "월", "주차장소", "주차대수"], root)
     monthly = monthly[monthly["주차장소"].str.strip() == "올림픽공원"] if not monthly.empty else monthly
     monthly_rows = []
-    for year, month, _, volume in monthly[["연도", "월", "주차장소", "주차대수"]].itertuples(index=False, name=None):
+    for record_year, month, _, volume in monthly[["연도", "월", "주차장소", "주차대수"]].itertuples(index=False, name=None):
         number = int(str(month).strip().removesuffix("월"))
         if 1 <= number <= 12:
-            monthly_rows.append({"year": int(year), "month": number, "vehicles": int(str(volume).replace(",", ""))})
+            monthly_rows.append({"year": int(record_year), "month": number, "vehicles": int(str(volume).replace(",", ""))})
     monthly_rows.sort(key=lambda item: (item["year"], item["month"]))
 
     july = optional_csv("parking_july_2024.csv", ["입차일시", "출차일시"], root)
@@ -46,7 +46,7 @@ def evidence(root=RAW):
     rental_rows = []
     if not rental.empty:
         starts = pd.to_datetime(rental["RENTLSPCE_BEGIN_DE"], format="%Y%m%d", errors="coerce")
-        rental = rental.loc[starts.dt.year == 2025].copy()
+        rental = rental.loc[starts.dt.year == year].copy()
         rental["venue"] = rental["FCLTY_NM"].map(venue_name)
         for venue, rows in rental.groupby("venue"):
             audience = {}

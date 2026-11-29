@@ -5,6 +5,8 @@
 
 > 입출차와 공연 자료는 **한국체육산업개발 공개데이터**다. 날씨 비교에는 서울 기상 관측을, 예측에는 Open-Meteo가 제공하는 GFS 예보를 사용한다. [공식 공고](https://www.ksponco.or.kr/board.es?act=view&bid=0001&list_no=85684&mid=a50301000000)는 기관 개방 데이터 1종 이상과 타 기관 데이터의 공동 활용을 허용한다.
 
+[다른 컴퓨터에서 실행하기](#실행)
+
 ## 기획안 대비 구현 현황
 
 | 기획안 기능 | 구현 | 화면 |
@@ -30,10 +32,12 @@
 월별 파일의 이름과 실제 기록의 월이 다르거나 같은 날이 여러 파일에 들어 있을 수 있다. `parking.market`은 입차 시각과 원본 일자 열을 대조하고, 겹치는 날짜는 원본 내용이 일치하는지 검사한다. 정리본에는 게이트와 입출차 시각만 넣는다. `--sample`을 지정하면 공통 관측일의 건수를 점검한 뒤 월별 원본에 없는 표본 내부 날짜를 보완한다.
 
 ```powershell
-python -m parking.market 'C:/Users/samgj/Desktop/data' --sample data/raw/parking_2025.csv
+python -m parking.market 'data/raw/market-downloads' --sample data/raw/parking_2025.csv
 python -m parking.sources linked
 python -m parking.train --forecast-date 2026-12-01
 ```
+
+`market-downloads`는 내려받은 월별 파일이 있는 폴더로 바꾼다.
 
 이 방식으로 정리한 데이터는 **3,139,523건, 337일**이다. 월별 CSV 332일과 공개 표본 5일(12월 2~6일)을 사용했다. 누락일은 7월 31일, 8월 2일, 12월 1일과 7~31일이다. `quality.json`에 원본 파일별로 실제로 들어 있던 월과 중복 날짜 수가 기록된다.
 
@@ -59,28 +63,46 @@ API 키는 `.env`에 둔다 (`.env.example` 참고). 입출차 API는 5초당 1�
 
 ## 실행
 
+### 다른 Windows PC에 설치
+
+Git, Python 3.13(64비트), Node.js 24를 준비한다. PowerShell에서 아래 명령으로 저장소를 받고 프런트엔드를 빌드한다. 저장소 열람 권한이 필요한 경우 GitHub 로그인부터 한다.
+
 ```powershell
-python -m pip install -r requirements.txt
-# data/raw/parking_2025_full/에 학습용 정리본을 둔다.
-# 정리본이 없으면 python -m parking.sources parking 으로 공개 표본을 받는다.
-python -m parking.sources linked         # 연계 데이터
-python -m parking.sources events --since 2024-12
-python -m parking.sources evidence
-python -m parking.weather archive
-python -m parking.weather latest
-python -m parking.aggregate --from 2026-11-11 --to 2026-11-28
+git clone https://github.com/inozosa/kospo.git
+Set-Location kospo
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 npm.cmd --prefix web ci
 npm.cmd --prefix web run build
-python -m uvicorn parking.api:app --host 127.0.0.1 --port 8000
 ```
 
-[대시보드](http://127.0.0.1:8000) · [API 명세](http://127.0.0.1:8000/docs). 첫 실행 때 집계와 학습을 하고 `data/processed/`에 캐시한다. 평가 결과만 보려면 `python -m parking.train`.
+### 가상 데이터로 전체 화면 실행
 
-PostgreSQL을 사용하려면 해당 서버를 띄우고 `.env`의 `PARKING_DATABASE_URL`에 빈 데이터베이스의 연결 주소를 넣는다. 앱이 테이블 생성과 15분 집계 적재를 수행한다. 이 PC의 로컬 인스턴스는 `%LOCALAPPDATA%\kospo-parking`에 있다. 재부팅 후에는 그 폴더의 `pgsql/bin/pg_ctl.exe`로 `pgdata`를 시작하고 `127.0.0.1:55432`에서 수신하도록 설정하면 된다.
+아래 명령을 한 번 실행하고 터미널에 `Application startup complete`가 표시되면 [연습 대시보드](http://127.0.0.1:8003)를 연다. 첫 실행에서는 가상 차량 기록을 생성하고 모델을 학습한다. API 키나 PostgreSQL 없이 출차 유도, 인력 배치, 자료 추가를 실습할 수 있다.
 
 ```powershell
-$pg = Join-Path $env:LOCALAPPDATA 'kospo-parking'
-& (Join-Path $pg 'pgsql/bin/pg_ctl.exe') -D (Join-Path $pg 'pgdata') -l (Join-Path $pg 'postgres.log') -o '-h 127.0.0.1 -p 55432' -w start
+.\.venv\Scripts\python.exe -m parking.full_site --serve
+```
+
+### 실제 데이터로 운영 화면 실행
+
+이전 PC에서 별도로 옮긴 `kospo-operating-data-2026-11-29.zip`을 저장소 최상위 폴더에 푼다. `data/raw/parking_2025_full/coverage.csv`와 `data/raw/live_three_gate_archive.csv`가 각각 해당 경로에 있으면 된다. 이 묶음에는 337일 입출차 정리본과 공연·날씨·보고서용 입력, 공개 실시간 관측 정리본이 들어 있다. 묶음이 없다면 [공개 데이터 출처](#공개-데이터-출처)의 수집 명령과 [월별 CSV 정리 절차](#문화빅데이터-플랫폼-월별-csv-사용)를 사용한다.
+
+```powershell
+Expand-Archive -LiteralPath 'C:\경로\kospo-operating-data-2026-11-29.zip' -DestinationPath .
+.\.venv\Scripts\python.exe -m parking.aggregate --reuse
+.\.venv\Scripts\python.exe -m uvicorn parking.api:app --host 127.0.0.1 --port 8002
+```
+
+첫 실행이 끝나면 [운영 대시보드](http://127.0.0.1:8002)에서 예측을 확인한다. 집계와 학습 결과는 `data/processed/`에 캐시된다. 수집용 API 키가 필요한 경우 `.env.example`을 복사해 새 컴퓨터의 `.env`에 값을 입력한다. 복사한 데이터로 예측하고 연습 화면을 실행하는 데에는 해당 키가 필요 없다. 최신 실측·날씨는 외부 서비스에 연결될 때 갱신된다.
+
+### 저장된 운영 이력 복원
+
+공식 예측 비교, 실시간 관측 이력, 저장한 운영안을 계속 쓰려면 PostgreSQL 17에 빈 `kospo` 데이터베이스를 만들고 같은 묶음에 있는 백업을 복원한다. 아래 명령은 로컬 기본 포트와 `postgres` 계정 예시다. 복원 뒤 새 PC의 실제 연결 주소를 `.env`의 `PARKING_DATABASE_URL`에 입력한 다음 운영 화면을 시작한다. 백업 없이 연결하면 앱이 테이블을 만들고 15분 집계를 적재한다.
+
+```powershell
+createdb -h 127.0.0.1 -U postgres kospo
+pg_restore --no-owner --no-privileges -h 127.0.0.1 -U postgres -d kospo data/processed/parking-postgresql.dump
 ```
 
 ## 모델
@@ -91,6 +113,23 @@ $pg = Join-Path $env:LOCALAPPDATA 'kospo-parking'
 - **평가**: 앞 75% 날짜로 학습하고 뒤 25%는 D-1·D-7 자료 마감 뒤 예측한다. 공연은 등록 시각으로 걸러 내고 관람객 수 추정에는 자료 마감일보다 앞선 공연 실적을 사용한다. 날씨는 유효 시각보다 1일·7일 앞에서 보존된 예보를 사용한다.
 - **서비스**: 평가 후 전체 날짜로 재학습한다. 2026년처럼 데이터 이후 날짜는 1년 전 같은 요일 실측을 기준 패턴으로 쓰고, 발행 간격이 하루를 넘으면 7일 전 평가에서 가장 정확했던 방식을 쓴다.
 - **공연 변수**: 연계 데이터는 회차 시작 1시간 전부터 5시간을 공연 시간으로 표시한다(캘린더 회차 234개로 확인). 미래 공연은 캘린더 시간 문구를 회차 시각으로 바꾸고, 관람객 수는 같은 공연 또는 같은 공연장의 2025년 실적 중앙값으로 추정한다.
+
+### 담당자 자료 추가
+
+- 대시보드의 **자료 추가**에서 공연장, 시작·종료 시각과 예상 관람객을 등록하면 해당 일정이 출입구별 예측과 자동 배치안에 반영된다.
+- 입출차 기록은 기존에 반영된 날짜와 겹치지 않는 완료일의 CSV를 사용한다. 화면에서 CSV 양식을 받을 수 있다. 재학습이 성공하면 예측에 반영되며, 학습하는 동안에는 기존 모델을 계속 사용한다.
+- 추가한 자료와 반영 기록은 `PARKING_STAFF_DATA_DIR`에 저장한다. 기본값은 데이터 폴더 아래의 `staff_updates`다.
+- **인력·차량 배치**에서 선택일의 가용 인력을 별도로 저장할 수 있다. 인력이 등록되지 않은 날은 12명으로 자동 추천한다.
+
+### 운영 시뮬레이션
+
+가상 공연 두 건의 동시 종료와 북2문 일부 폐쇄를 `data/scenarios/combined-concert.json`에서 읽어 조치 없음과 추천 배치를 비교한다. 시연 인원 변경은 이 화면의 계산에만 적용된다. 가상 입력은 운영 자료·학습·PostgreSQL과 분리되어 있다. 이 파일을 다른 폴더로 옮긴 뒤 대시보드를 새로 열면 시뮬레이션 메뉴가 사라지고, 같은 위치에 돌려놓으면 다시 사용할 수 있다.
+
+**출차 차량 유도**는 15분별 예상 출차 수요를 각 출구에서 먼저 처리하고, 남은 대기 차량 중 일부를 여유 있는 출구로 안내하는 안을 비교한다. 동2문 24시간, 북2문·남2문 06:00~22:30을 기본으로 사용한다. 행사 당일 열린 연결 통로와 도로별·공통 합류부 처리량은 배치 화면에서 조정할 수 있다. 가상 시나리오의 도로 처리량은 연습용 가정이다.
+
+### 전체 연습 모드
+
+`python -m parking.full_site --serve`로 [연습 대시보드](http://127.0.0.1:8003)를 열 수 있다. 11월 29일 16:20의 가상 운영 상황을 기준으로 오늘 운영, 혼잡 일정, 근무 인원, 보고서, 예측 검증과 자료 추가를 실습한다. 연습 모드의 입력, 학습 결과, 업로드 파일, 운영안 기록은 `data/full_site_simulation/`에 저장한다. 연습을 치울 때는 이 폴더를 옮기거나 지우고 실제 운영 화면을 새로고침한다.
 
 ### 공식 실시간 주차 합계 예측
 

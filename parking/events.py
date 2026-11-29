@@ -15,7 +15,7 @@ from difflib import SequenceMatcher
 import numpy as np
 import pandas as pd
 
-from .data import KST, RAW, encoding
+from .data import KST, RAW, encoding, kst
 
 WEEKDAYS = "월화수목금토일"
 # 공식 주차 안내의 '가장 가까운 입구' 첫 번째 항목
@@ -158,6 +158,7 @@ def blocks(hours):
 class EventBook:
     def __init__(self, root=RAW, holidays=None):
         self.holidays = holidays or {}
+        self.staff_events = ()
         self.calendar = self._calendar(root)
         self.linked = self._linked(root)
         self.linked_hours = set(self.linked.index)
@@ -283,8 +284,24 @@ class EventBook:
                     start = pd.Timestamp(datetime(day.year, day.month, day.day, hour, minute)).tz_localize(KST)
                     rows.append({"event_id": event.event_id, "name": event.name, "venue": event.venue,
                                  "gate": VENUE_GATE.get(event.venue), "start": start, "audience": round(audience),
-                                 "time_parsed": parsed, "url": event.url})
-        return pd.DataFrame(rows, columns=["event_id", "name", "venue", "gate", "start", "audience", "time_parsed", "url"])
+                                 "end": start + pd.Timedelta(hours=3), "end_estimated": True,
+                                 "staff_audience": False, "time_parsed": parsed, "url": event.url})
+        staff_rows = []
+        for item in getattr(self, "staff_events", ()):
+            start = kst(item["start"])
+            if not first_day <= start.date() <= last_day or (issued is not None and kst(item["published_at"]) > issued):
+                continue
+            supplied = item["audience"] is not None
+            audience = item["audience"] if supplied else round(show_audience.get(norm(item["name"]))
+                                                              or venue_audience.get(item["venue"]) or default_audience)
+            staff_rows.append({"event_id": item["id"], "name": item["name"], "venue": item["venue"],
+                               "gate": VENUE_GATE.get(item["venue"]), "start": start, "end": kst(item["end"]),
+                               "end_estimated": False, "audience": audience, "staff_audience": supplied,
+                               "time_parsed": True, "url": None})
+        replaced = {(item["venue"], item["start"]) for item in staff_rows}
+        rows = [item for item in rows if (item["venue"], item["start"]) not in replaced]
+        return pd.DataFrame(rows + staff_rows, columns=["event_id", "name", "venue", "gate", "start",
+                            "end", "end_estimated", "audience", "staff_audience", "time_parsed", "url"])
 
     # ----- 시간별 공연 표 -----
     def _hourly(self):
@@ -334,9 +351,11 @@ class EventBook:
                 span_hours = defaultdict(lambda: {"count": 0, "audience": 0.0, "gates": defaultdict(float)})
                 spans = []
                 for item in planned.itertuples(index=False):
-                    spans.append((item.start, item.start + pd.Timedelta(hours=3)))
-                    for offset in range(LINKED_BLOCK_HOURS):
-                        hour = item.start.floor("h") + pd.Timedelta(hours=LINKED_OFFSET_HOURS + offset)
+                    spans.append((item.start, item.end))
+                    first_hour = item.start.floor("h") + pd.Timedelta(hours=LINKED_OFFSET_HOURS)
+                    stop_hour = (first_hour + pd.Timedelta(hours=LINKED_BLOCK_HOURS) if item.end_estimated
+                                 else item.end.ceil("h") + pd.Timedelta(hours=1))
+                    for hour in pd.date_range(first_hour, stop_hour, freq="h", inclusive="left"):
                         row = span_hours[hour]
                         row["count"] += 1
                         row["audience"] += item.audience
@@ -376,11 +395,13 @@ class EventBook:
         for item in sessions_frame.itertuples(index=False):
             stamp = item.start.floor("h") + pd.Timedelta(hours=self.offset_hours)
             observed = stamp in self.linked_hours
-            shown.append({"name": item.name, "venue": item.venue, "gate": item.gate, "start": item.start.isoformat(),
-                          "end": (item.start + pd.Timedelta(hours=3)).isoformat(), "end_estimated": True,
-                          "audience": int(item.audience) if item.audience else None,
-                          "audience_source": "2025 실적 기반 추정" if item.audience else "관람객 자료 없음",
-                          "time_parsed": bool(item.time_parsed), "url": item.url, "observed_period": observed})
+            shown.append({"name": item.name, "venue": item.venue, "gate": item.gate if pd.notna(item.gate) else None,
+                          "start": item.start.isoformat(),
+                          "end": item.end.isoformat(), "end_estimated": bool(item.end_estimated),
+                          "audience": int(item.audience) if item.audience or item.staff_audience else None,
+                          "audience_source": "담당자 입력" if item.staff_audience else "2025 실적 기반 추정" if item.audience else "관람객 자료 없음",
+                          "time_parsed": bool(item.time_parsed), "url": item.url if pd.notna(item.url) else None,
+                          "observed_period": observed})
         if issued is None and not shown and not self.linked.empty:
             day = first_day
             while day <= last_day:

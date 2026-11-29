@@ -33,6 +33,7 @@ class GatePlan(BaseModel):
     exit_lanes: int = Field(default=2, ge=0, le=10)
     extra_exit_lanes: int = Field(default=0, ge=0, le=10)
     lane_throughput: int | None = Field(default=None, ge=1, le=1000)
+    gate_exit_capacity: int | None = Field(default=None, ge=1, le=5000)
     entry_capacity: int | None = Field(default=None, ge=1, le=5000)
     starting_vehicles: int | None = Field(default=None, ge=0, le=10000)
 
@@ -54,6 +55,7 @@ class Plan(BaseModel):
     vehicles_per_staff: int = Field(default=60, ge=1, le=1000)
     exit_limit_per_staff: int | None = Field(default=None, ge=1, le=1000)
     surge_gate: str | None = None
+    venue_gate: str | None = None
     surge_out: int = Field(default=0, ge=0, le=3000)
 
     @model_validator(mode="after")
@@ -65,6 +67,8 @@ class Plan(BaseModel):
             raise ValueError("최소 배치 인원 합계가 가용 인력을 초과합니다.")
         if self.surge_out and self.surge_gate not in names:
             raise ValueError("추가 출차 수요를 적용할 게이트를 입력하세요.")
+        if self.venue_gate is not None and self.venue_gate not in MAIN_GATES:
+            raise ValueError("공연 인접 출입구를 선택하세요.")
         return self
 
 
@@ -80,16 +84,20 @@ def allocate(workload, minimum, total):
     return staff
 
 
-def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0):
+def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0, entry_limit=None, venue_gate=None):
     assigned = arrivals.copy()
     threshold = {gate: floor(capacity * target_percent / 100) for gate, capacity in capacities.items()}
     moved = []
     for source in sorted(projected, key=lambda gate: projected[gate] - threshold[gate], reverse=True):
         excess = min(floor(arrivals[source] * share), max(0, projected[source] - threshold[source]))
-        for dest in sorted(projected, key=lambda gate: (threshold[gate] - projected[gate], -distance(source, gate)), reverse=True):
+        for dest in sorted(projected, key=lambda gate: (
+            threshold[gate] - projected[gate], -distance(venue_gate or source, gate), -distance(source, gate)
+        ), reverse=True):
             if source == dest or not excess:
                 continue
             count = min(excess, max(0, threshold[dest] - projected[dest]))
+            if entry_limit and entry_limit.get(dest):
+                count = min(count, max(0, max(entry_limit[dest], arrivals[dest]) - assigned[dest]))
             if count:
                 assigned[source] -= count
                 assigned[dest] += count
@@ -101,7 +109,7 @@ def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0
 
 
 # ----- 최적화 -----
-def optimize_reroute(gates, start, arrivals, departures, capacity, target_percent, share, entry_limit=None):
+def optimize_reroute(gates, start, arrivals, departures, capacity, target_percent, share, entry_limit=None, venue_gate=None):
     """차량 분산 선형계획 (GLOP).
 
     목표: ① 목표 점유율을 넘는 양(수용 대수 대비 비율 × 15분)의 합 ② 목표를 넘는 최대 점유율 ③ 이동 거리 순으로 작게.
@@ -117,6 +125,11 @@ def optimize_reroute(gates, start, arrivals, departures, capacity, target_percen
     peak_over = solver.NumVar(0, solver.infinity(), "peak_over")
     solver.Add(peak_over >= peak - target)
     excess = []
+    highs = [solver.NumVar(0, solver.infinity(), "") for _ in range(slots)]
+    lows = [solver.NumVar(0, solver.infinity(), "") for _ in range(slots)]
+    baseline = start[:, None] + np.cumsum(arrivals - departures, axis=1)
+    if not pairs or not any((baseline[i] > target * capacity[i]).any() for i in range(len(gates))):
+        return arrivals.copy(), [], None
     for i in range(len(gates)):
         level = start[i]
         for t in range(slots):
@@ -131,9 +144,13 @@ def optimize_reroute(gates, start, arrivals, departures, capacity, target_percen
                 over = solver.NumVar(0, solver.infinity(), "")
                 solver.Add(over * capacity[i] >= level - target * capacity[i])
                 solver.Add(level <= peak * capacity[i])
+                solver.Add(level <= max(capacity[i], baseline[i, t]))
+                solver.Add(highs[t] * capacity[i] >= level)
+                solver.Add(lows[t] * capacity[i] <= level + max(0, -baseline[i, t]))
                 excess.append(over)
-    cost = sum(distance(gates[i], gates[j]) * var for (i, j, _), var in move.items())
-    solver.Minimize(sum(excess) + peak_over + 1e-5 * cost)
+    cost = sum((distance(gates[i], gates[j]) + distance(venue_gate or gates[j], gates[j])) * var
+               for (i, j, _), var in move.items())
+    solver.Minimize(sum(excess) + peak_over + 0.02 / slots * sum(high - low for high, low in zip(highs, lows)) + 1e-5 * cost)
     if solver.Solve() != pywraplp.Solver.OPTIMAL:
         return arrivals.copy(), [], None
     assigned = arrivals.astype(float).copy()
@@ -205,7 +222,7 @@ def scenario_arrays(frame, starting, gates):
     return stamps, arrivals, departures
 
 
-def run_plan(plan, gates, stamps, arrivals, departures, start, kind):
+def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
     settings = {gate.name: gate for gate in plan.gates}
     effective = np.array([settings[g].capacity - settings[g].closed_spaces for g in gates], dtype=float)
     slots = len(stamps)
@@ -216,7 +233,7 @@ def run_plan(plan, gates, stamps, arrivals, departures, start, kind):
             limits = [settings[g].entry_capacity for g in gates]
             assigned, moves, peak_bound = optimize_reroute(gates, start, arrivals, departures, effective,
                                                            plan.target_percent, plan.divert_share / 100,
-                                                           limits if any(limits) else None)
+                                                           limits if any(limits) else None, plan.venue_gate)
         else:
             level = start.astype(float).copy()
             totals = defaultdict(int)
@@ -224,7 +241,8 @@ def run_plan(plan, gates, stamps, arrivals, departures, start, kind):
                 projected = {g: int(level[i] + arrivals[i, t] - departures[i, t]) for i, g in enumerate(gates)}
                 incoming = {g: int(arrivals[i, t]) for i, g in enumerate(gates)}
                 result, moved = transfer_arrivals(incoming, projected, dict(zip(gates, effective)),
-                                                  plan.target_percent, plan.divert_share / 100)
+                                                  plan.target_percent, plan.divert_share / 100,
+                                                  {g: settings[g].entry_capacity for g in gates}, plan.venue_gate)
                 for i, g in enumerate(gates):
                     assigned[i, t] = result[g]
                 for item in moved:
@@ -235,7 +253,7 @@ def run_plan(plan, gates, stamps, arrivals, departures, start, kind):
     surge = np.zeros_like(arrivals)
     if plan.surge_out and plan.surge_gate in gates:
         surge[gates.index(plan.surge_gate), 0] = plan.surge_out
-    demand_work = assigned + departures + surge
+    demand_work = assigned + exit_flow + surge
     minimum = [settings[g].minimum_staff for g in gates]
     crews, shortfall, solver_status = [], None, None
     if kind == "optimized":
@@ -263,6 +281,8 @@ def run_plan(plan, gates, stamps, arrivals, departures, start, kind):
             lanes = settings[g].exit_lanes + (settings[g].extra_exit_lanes if kind != "none" else 0)
             if settings[g].lane_throughput:
                 limit[i] = lanes * settings[g].lane_throughput
+            elif settings[g].gate_exit_capacity:
+                limit[i] = settings[g].gate_exit_capacity
             if plan.exit_limit_per_staff:
                 limit[i] = min(limit[i], staff[i, t] * plan.exit_limit_per_staff)
         out = np.minimum(demand, limit)
@@ -280,11 +300,12 @@ def run_plan(plan, gates, stamps, arrivals, departures, start, kind):
 
 def summary_metrics(result, plan, gates):
     percent = result["percent"]
-    busy = np.nanmax(percent, axis=0) >= plan.target_percent
-    spread = np.nanmax(percent, axis=0) - np.nanmin(percent, axis=0) if len(gates) > 1 else np.zeros(percent.shape[1])
+    open_percent = percent[result["effective"] > 0]
+    busy = (open_percent >= plan.target_percent).any(axis=0)
+    spread = float(np.ptp(open_percent, axis=0).mean()) if len(open_percent) > 1 else 0
     load = result["work"] / np.maximum(result["staff"], 1)
-    return {"max_percent": round(float(np.nanmax(percent)), 1), "busy_minutes": int(busy.sum() * 15),
-            "imbalance": round(float(np.nanmean(spread)), 1),
+    return {"max_percent": round(float(open_percent.max()), 1) if open_percent.size else None, "busy_minutes": int(busy.sum() * 15),
+            "imbalance": round(spread, 1),
             "max_overflow": int(np.maximum(0, result["levels"] - result["effective"][:, None]).max()),
             "max_backlog": int(result["backlogs"].max()), "staff_shortfall": int(result["shortfall"] or 0),
             "peak_load_per_staff": round(float(load.max()), 1),
@@ -296,11 +317,12 @@ def simulate(frame, starting, plan):
     gates = [gate.name for gate in plan.gates]
     settings = {gate.name: gate for gate in plan.gates}
     stamps, arrivals, departures = scenario_arrays(frame, starting, gates)
+    flow = frame.pivot(columns="gate", values="exits").reindex(index=stamps, columns=gates).to_numpy().T
     start = np.array([starting[g] if settings[g].starting_vehicles is None else settings[g].starting_vehicles for g in gates])
     baseline_start = np.array([starting[g] for g in gates])
-    none = run_plan(plan, gates, stamps, arrivals, departures, baseline_start, "none")
-    rule = run_plan(plan, gates, stamps, arrivals, departures, start, "rule")
-    chosen = run_plan(plan, gates, stamps, arrivals, departures, start, plan.method) if plan.method == "optimized" else rule
+    none = run_plan(plan, gates, stamps, arrivals, departures, flow, baseline_start, "none")
+    rule = run_plan(plan, gates, stamps, arrivals, departures, flow, start, "rule")
+    chosen = run_plan(plan, gates, stamps, arrivals, departures, flow, start, plan.method) if plan.method == "optimized" else rule
     nominal = np.array([settings[g].capacity for g in gates], dtype=float)
     records = []
     for t, stamp in enumerate(stamps):
@@ -369,8 +391,12 @@ def windows(rows, qualifies):
     return ranges
 
 
-def lane_defaults(lanes, gate):
-    """2025년 관측 차로 처리량으로 만든 출입구 기본값 (정산 기록 제외)."""
+def lane_defaults(lanes, gate, gate_totals=None):
+    """같은 출입구의 관측 처리량으로 운영 기본값을 구성한다."""
+    if gate_totals:
+        return {"exit_lanes": 0, "lane_throughput": None,
+                "gate_exit_capacity": gate_totals.get("exit", {}).get(gate, {}).get("peak"),
+                "entry_capacity": gate_totals.get("entry", {}).get(gate, {}).get("peak")}
     exits = [lane for lane in lanes.get("exit", {}).get(gate, []) if not lane["lane"].startswith("정산")]
     entries = [lane for lane in lanes.get("entry", {}).get(gate, []) if not lane["lane"].startswith("정산")]
     return {"exit_lanes": len(exits) or 2,
@@ -378,8 +404,8 @@ def lane_defaults(lanes, gate):
             "entry_capacity": sum(lane["peak"] for lane in entries) or None}
 
 
-def recommend(frame, starting, gates, capacity, lanes, staff=12):
+def recommend(frame, starting, gates, capacity, lanes, staff=12, gate_totals=None, venue_gate=None):
     """메인 화면용 기본 운영안: 기본 가정으로 최적화를 한 번 돌린다."""
-    plan = Plan(gates=[GatePlan(name=gate, capacity=capacity[gate], minimum_staff=1, **lane_defaults(lanes, gate))
-                       for gate in gates], staff=max(staff, len(gates)), vehicles_per_staff=40)
+    plan = Plan(gates=[GatePlan(name=gate, capacity=capacity[gate], minimum_staff=1, **lane_defaults(lanes, gate, gate_totals))
+                       for gate in gates], staff=max(staff, len(gates)), vehicles_per_staff=40, venue_gate=venue_gate)
     return simulate(frame, starting, plan)

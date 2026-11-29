@@ -1,8 +1,9 @@
+import asyncio
 import csv
 import io
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -15,12 +16,17 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .aggregate import AggregateForecast, CAPACITY
+from .benchmark import OFFICIAL_URL, capture, official_outlook, paired_scores
 from .data import (DEFAULT_YEAR, MAIN_GATES, RAW, ROOT, TARGETS, congestion_summary, default_parking_path,
                    demo_history, history_cache_key, kst, load_history)
 from .evidence import evidence
 from .model import GROUPS, HORIZONS, MODEL_NAMES, TARGET_NAMES, Context, Engine, load_engine
-from .operations import Plan, recommend, simulate
+from .nowcast import short_term
+from .operations import Plan, lane_defaults, recommend, simulate
 from .sources import SEOUL, live_count, setting
+from .storage import ParkingStore
+from .weather import LATEST, WeatherBook, collect
 
 DIST = ROOT / "web" / "dist"
 BUSY, FULL = 85, 100
@@ -43,13 +49,24 @@ async def lifespan(app):
     else:
         engine = Engine(demo_history(), context, log=log.info)
     app.state.engine = engine
+    app.state.store = ParkingStore(setting("PARKING_DATABASE_URL"))
+    app.state.store.initialize(engine.history, history_cache_key(raw, year) if raw.exists() else "demo")
+    app.state.aggregate = AggregateForecast()
     quality = (raw if raw.is_dir() else raw.parent) / "quality.json"
     app.state.quality = json.loads(quality.read_text(encoding="utf-8")) if quality.is_file() else None
+    market = app.state.quality and app.state.quality.get("source") == "market"
+    app.state.gate_totals = engine.history.counts.get("gate_throughput", {}) if market else {}
     app.state.congestion = congestion_summary(data_root)
     app.state.evidence = evidence(data_root)
     app.state.factors = factor_tables(engine)
     app.state.exit_offset = exit_offset(engine)
-    yield
+    refresh = asyncio.create_task(refresh_sources(app, data_root))
+    try:
+        yield
+    finally:
+        refresh.cancel()
+        with suppress(asyncio.CancelledError):
+            await refresh
 
 
 app = FastAPI(title="올림픽공원 주차운영", lifespan=lifespan)
@@ -116,10 +133,12 @@ def status():
     engine = app.state.engine
     history = engine.history
     events = engine.context.events
+    lanes = history.counts.get("lanes", {})
     return {"today": today().isoformat(), "demo": history.demo, "gates": engine.gates,
             "main_gates": [gate for gate in MAIN_GATES if gate in engine.gates],
-            "history": {key: value for key, value in history.counts.items() if key != "lanes"},
-            "lanes": history.counts.get("lanes", {}),
+            "history": {key: value for key, value in history.counts.items() if key not in ("lanes", "gate_throughput")},
+            "lanes": lanes, "gate_throughput": history.counts.get("gate_throughput", {}),
+            "operations_defaults": {gate: lane_defaults(lanes, gate, app.state.gate_totals) for gate in MAIN_GATES},
             "capacity": engine.capacity, "thresholds": {"busy": BUSY, "full": FULL},
             "training_days": engine.evaluation_train_days,
             "final_training_days": engine.final_train_days,
@@ -129,6 +148,7 @@ def status():
             "validation_dates": [day.isoformat() for day in engine.validation_days],
             "congestion": app.state.congestion,
             "events": events.summary(), "holidays": len(engine.context.holidays),
+            "weather": engine.context.weather.summary(), "database": "PostgreSQL" if app.state.store.dsn else "파일",
             "features": [{"name": name, "group": GROUPS[name]} for name in engine.features],
             "selected": {target: MODEL_NAMES[method] for target, method in engine.selected.items()},
             "recommended": {target: MODEL_NAMES[method] for target, method in engine.recommended.items()},
@@ -148,19 +168,86 @@ def cached_live(minute):
     return {"available": True, "total": count, "fetched_at": datetime.now(SEOUL).isoformat()}
 
 
+def collect_live(store, minute):
+    result = dict(cached_live(minute))
+    if result["available"]:
+        store.record_live(minute, datetime.fromisoformat(result["fetched_at"]), result["total"])
+    return result
+
+
+async def refresh_sources(app, root):
+    attempts = 0
+    captured_slot = None
+    while True:
+        try:
+            now = datetime.now(SEOUL)
+            await asyncio.to_thread(collect_live, app.state.store, now.replace(second=0, microsecond=0))
+            slot = kst(now).floor("5min")
+            if slot != captured_slot and app.state.store.dsn and app.state.aggregate.bundle:
+                try:
+                    official = await asyncio.to_thread(official_outlook)
+                except (OSError, ValueError) as exc:
+                    log.info("Official parking forecast unavailable: %s", type(exc).__name__)
+                    official = {}
+                saved_at = datetime.now(SEOUL)
+                if await asyncio.to_thread(capture, app.state.aggregate, app.state.store, saved_at, official):
+                    captured_slot = kst(saved_at).floor("5min")
+            path = root / LATEST
+            if attempts % 30 == 0 and (not path.exists() or now.timestamp() - path.stat().st_mtime > 4 * 3600):
+                await asyncio.to_thread(collect, "latest", root=root)
+                engine = app.state.engine
+                engine.context.weather = WeatherBook(root)
+                engine._cache.clear()
+        except Exception as exc:
+            log.info("Public data refresh unavailable: %s", type(exc).__name__)
+        attempts += 1
+        await asyncio.sleep(60)
+
+
 @app.get("/api/live")
 def live():
-    result = dict(cached_live(datetime.now(SEOUL).replace(second=0, microsecond=0)))
+    current = datetime.now(SEOUL)
+    result = collect_live(app.state.store, current.replace(second=0, microsecond=0))
     engine = app.state.engine
+    snapshots = app.state.store.recent_live(datetime.now(SEOUL))
     if result.get("available"):
         now = kst(datetime.now(SEOUL)).floor("15min")
         frame = engine.forecast(now.date(), 1, issued_at(now.date()))
         main = [gate for gate in MAIN_GATES if gate in engine.gates]
-        predicted = int(frame[(frame.index == now) & frame["gate"].isin(main)]["remaining"].sum())
+        current_gates = frame[(frame.index == now) & frame["gate"].isin(main)]
+        predicted = int(current_gates["remaining"].sum())
         result.update({"predicted_now": predicted, "difference": result["total"] - predicted,
-                       "capacity": sum(engine.capacity[gate] for gate in main),
-                       "percent": round(result["total"] / max(1, sum(engine.capacity[gate] for gate in main)) * 100, 1)})
+                       "capacity": CAPACITY, "percent": round(result["total"] / CAPACITY * 100, 1),
+                       "gate_estimates": [{"gate": row.gate, "remaining": int(row.remaining),
+                           "percent": round(100 * row.remaining / engine.capacity[row.gate], 1)}
+                           for row in current_gates.itertuples()]})
+    if snapshots and set(MAIN_GATES) <= set(engine.gates):
+        first = (current - timedelta(hours=1)).date()
+        last = (current + timedelta(hours=2)).date()
+        baseline = engine.forecast(first, (last - first).days + 1, kst(current).floor("15min"))
+        result["nowcast"] = short_term(baseline, snapshots, datetime.now(SEOUL))
+    result["aggregate_forecast"] = app.state.aggregate.forecast(snapshots, current)
     return result
+
+
+@app.get("/api/parking-benchmark")
+def parking_benchmark(days: int = Query(7, ge=1, le=31)):
+    now = datetime.now(SEOUL)
+    store = app.state.store
+    rows = store.forecast_comparisons(now - timedelta(days=days), now)
+    paired = [row for row in rows if row["official_total"] is not None]
+    latest_pairs = {}
+    for row in paired:
+        latest_pairs.setdefault(row["target_at"], row)
+    displayed = sorted(latest_pairs.values(), key=lambda row: row["target_at"], reverse=True)[:20]
+    formatted = [{**row, **{key: kst(row[key]).isoformat() if row[key] else None
+                           for key in ("captured_at", "target_at", "observed_at")}} for row in displayed]
+    bundle = app.state.aggregate.bundle
+    return {"collecting": bool(store.dsn and bundle), "source": OFFICIAL_URL, "lookback_days": days,
+            "captured_targets": len(latest_pairs),
+            "observed_targets": sum(row["observed"] is not None for row in latest_pairs.values()),
+            "scores": paired_scores(paired), "rows": formatted,
+            "offline_evaluation": bundle["report"] if bundle else None}
 
 
 @app.get("/api/forecast")
@@ -187,11 +274,15 @@ def forecast(day: date | None = None, days: int = Query(1, ge=1, le=7),
         hourly[name] = (series / engine.capacity[name] * 100).round(0)
     occupancy = [{"time": stamp.isoformat(), **{name: int(hourly[name][stamp]) for name in main}}
                  for stamp in hourly[main[0]].index] if main else []
-    events = engine.context.events.day_events(day, day + timedelta(days=days - 1))
+    events = engine.context.events.day_events(day, day + timedelta(days=days - 1), issued)
+    weather_index = pd.date_range(kst(day), periods=days * 24, freq="h")
+    weather = engine.context.weather.features(weather_index, issued).dropna(how="all")
+    weather_rows = [{"time": at.isoformat(), **{name: round(float(value), 1) if pd.notna(value) else None
+                     for name, value in values.items()}} for at, values in weather.iterrows()]
     reference = engine.reference_info(day, issued)
     return {"date": day.isoformat(), "days": days, "gate": gate, "interval": int(interval),
             "issued_at": issued.isoformat(), "retrospective": day < today(), "summary": summarize(rows, capacity),
-            "rows": timeline, "by_gate": by_gate, "occupancy": occupancy, "events": events, "method": method,
+            "rows": timeline, "by_gate": by_gate, "occupancy": occupancy, "events": events, "weather": weather_rows, "method": method,
             "holiday": engine.context.holidays.get(day.isoformat()), "reference": reference,
             "observed": day <= engine.history.dates[-1] and day >= engine.history.dates[0]}
 
@@ -258,6 +349,7 @@ def daily_table(engine):
         part = frame[frame["gate"] == gate]["remaining"]
         table[f"peak_{gate}"] = part.groupby(part.index.date).max() / engine.capacity[gate] * 100
     table["peak_percent"] = table[[f"peak_{gate}" for gate in main]].max(axis=1) if main else np.nan
+    table["peak_gate"] = table[[f"peak_{gate}" for gate in main]].idxmax(axis=1).str.removeprefix("peak_") if main else None
     index = pd.date_range(kst(table.index[0]), kst(table.index[-1] + timedelta(days=1)), freq="h", inclusive="left")
     events, _ = engine.context.events.features(index, [])
     by_day = events.groupby(pd.Index(index.date))
@@ -285,22 +377,32 @@ def factor_tables(engine):
         return rows
 
     kind = np.where(table["holiday"], "공휴일", np.where(table["weekday"] >= 5, "주말", "평일"))
-    audience_labels = ["공연 없음", "3천 명 미만", "3천~1만 명", "1만 명 이상"]
+    has_show = table["shows"] > 0
+    audience_labels = ["공연 없음", "3천 명 미만", "3천~1만 명", "1만 명 이상", "관람객 자료 없음"]
     audience = pd.cut(table["audience"], [-1, 0, 3000, 10000, 1e9], labels=False)
+    audience = audience.mask(has_show & (table["audience"] == 0), 4)
     shows = table["shows"].clip(upper=3).astype(int)
     days_label = {0: "공연 없음", 1: "1개", 2: "2개", 3: "3개 이상"}
+    weather = engine.context.weather.observed.copy()
+    weather.index = pd.to_datetime(weather["timestamp"], format="mixed", errors="coerce").dt.date
+    rain = pd.to_numeric(weather["rain_mm"], errors="coerce").fillna(0).groupby(level=0).sum().reindex(table.index)
+    temperature = pd.to_numeric(weather["temperature"], errors="coerce").groupby(level=0).mean().reindex(table.index)
+    rain_group = rain.map(lambda value: ("강수일" if value > 0 else "무강수일") if pd.notna(value) else None)
+    temperature_group = pd.cut(temperature, [-np.inf, 5, 15, 25, np.inf], labels=False)
     return {
         "day_type": group(kind, lambda key: key),
-        "event": group(np.where(table["audience"] > 0, "공연 있음", "공연 없음"), lambda key: key),
+        "event": group(np.where(has_show, "공연 있음", "공연 없음"), lambda key: key),
         "audience": group(audience.astype(int), lambda key: audience_labels[key]),
         "shows": group(shows, days_label),
         "month": group(table["month"], lambda key: f"{key}월"),
         "weekday": group(table["weekday"], lambda key: "월화수목금토일"[key] + "요일"),
-        "top_days": [{"date": day.isoformat(), "entries": int(row.entries), "peak_remaining": int(row.peak_remaining),
-                      "peak_percent": round(float(row.peak_percent), 1), "audience": int(row.audience), "shows": int(row.shows),
+        "top_days": [{"date": day.isoformat(), "gate": row.peak_gate, "entries": int(row.entries), "peak_remaining": int(row.peak_remaining),
+                      "peak_percent": round(float(row.peak_percent), 1),
+                      "audience": None if row.shows and not row.audience else int(row.audience), "shows": int(row.shows),
                       "day_off": bool(row.day_off)}
                      for day, row in table.sort_values("peak_percent", ascending=False).head(10).iterrows()],
-        "weather": "연계 데이터의 기상 항목은 API에 없고 일괄 CSV에도 2025년 11~12월 476시간만 있어 날씨 영향은 학습하지 않았습니다.",
+        "weather": {"rain": group(rain_group, str), "temperature": group(temperature_group, {0: "5°C 이하",
+                    1: "5~15°C", 2: "15~25°C", 3: "25°C 초과"})},
     }
 
 
@@ -344,8 +446,12 @@ def history(start: date, days: int = Query(7, ge=1, le=366), gate: str = "all",
     if mode == "forecast" and days > 31:
         raise HTTPException(400, "예측 보고서는 31일까지 조회할 수 있습니다.")
     if mode == "actual":
-        values = engine.history.frame
-        values = values[(values.index >= kst(start)) & (values.index < kst(start + timedelta(days=days)))]
+        start_at, end_at = kst(start), kst(start + timedelta(days=days))
+        if app.state.store.dsn:
+            values = app.state.store.observations(start_at, end_at)
+        else:
+            values = engine.history.frame
+            values = values[(values.index >= start_at) & (values.index < end_at)]
     else:
         values = engine.forecast(start, days, issued_at(start))
     capacity = capacity_of(engine, gate)
@@ -398,7 +504,7 @@ def outlook(start: date | None = None, days: int = Query(14, ge=1, le=31)):
             summary = summarize(choose_rows(part, gate), engine.capacity[gate])
             gates.append({"gate": gate, "peak_percent": summary["peak_percent"], "peak_time": summary["peak_time"],
                           "busy": bool(summary["busy_windows"]), "full_at": summary["full_at"]})
-        events = engine.context.events.day_events(day, day)
+        events = engine.context.events.day_events(day, day, issued_at(start))
         worst = max(gates, key=lambda item: item["peak_percent"]) if gates else None
         result.append({"date": day.isoformat(), "holiday": engine.context.holidays.get(day.isoformat()),
                        "entries": int(part["entries"].sum()), "events": events, "gates": gates, "worst": worst,
@@ -420,6 +526,15 @@ def plan_frame(engine, day, slot, slots, names):
     return subset[(subset.index >= start) & (subset.index < end)], starting, start, end
 
 
+def planned_venue_gate(engine, day, start, end):
+    events = engine.context.events.day_events(day, end.date(), issued_at(day))
+    nearby = [item for item in events if item["gate"] in MAIN_GATES
+              and pd.Timestamp(item["start"]) - pd.Timedelta(hours=1) < end
+              and pd.Timestamp(item["end"]) + pd.Timedelta(hours=1) >= start]
+    event = max(nearby, key=lambda item: item["audience"] or 0, default=None)
+    return event["gate"] if event else None
+
+
 @app.post("/api/simulate")
 def simulation(plan: Plan, day: date, slot: int = Query(64, ge=0, le=95),
                slots: int = Query(12, ge=1, le=48)):
@@ -428,9 +543,13 @@ def simulation(plan: Plan, day: date, slot: int = Query(64, ge=0, le=95),
     for name in names:
         check_gate(engine, name)
     window, starting, start, end = plan_frame(engine, day, slot, slots, names)
+    if plan.venue_gate is None:
+        plan = plan.model_copy(update={"venue_gate": planned_venue_gate(engine, day, start, end)})
     result = simulate(window, starting, plan)
     result["start"] = start.isoformat()
     result["end"] = end.isoformat()
+    result["venue_gate"] = plan.venue_gate
+    app.state.store.record_scenario(day, plan.model_dump(mode="json"), result["comparison"])
     return result
 
 
@@ -447,17 +566,19 @@ def recommendation(day: date | None = None, staff: int = Query(12, ge=3, le=100)
     load = total.rolling(16, min_periods=1).sum().shift(-15).fillna(0)
     slot = int(np.argmax(load.to_numpy()[:96 - 15]))
     window, starting, start, end = plan_frame(engine, day, slot, 16, names)
-    result = recommend(window, starting, names, engine.capacity, engine.history.counts.get("lanes", {}), staff)
+    venue_gate = planned_venue_gate(engine, day, start, end)
+    result = recommend(window, starting, names, engine.capacity, engine.history.counts.get("lanes", {}), staff,
+                       gate_totals=app.state.gate_totals, venue_gate=venue_gate)
     return {"start": start.isoformat(), "end": end.isoformat(), "shifts": result["shifts"], "crews": result["crews"], "moves": result["moves"],
-            "comparison": result["comparison"], "gates": result["gates"]}
+            "comparison": result["comparison"], "gates": result["gates"], "venue_gate": venue_gate}
 
 
 @app.get("/api/departure")
 def departure(day: date, slot: int | None = Query(None, ge=0, le=95), gate: str = "all"):
     engine = app.state.engine
     check_gate(engine, gate)
-    events = engine.context.events.day_events(day, day)
-    big = [item for item in events if item["audience"] >= 1000]
+    events = engine.context.events.day_events(day, day, issued_at(day))
+    big = [item for item in events if item["audience"] is not None and item["audience"] >= 1000]
     if slot is None:
         if big:
             moment = pd.Timestamp(big[-1]["start"]) + pd.Timedelta(minutes=app.state.exit_offset - 30)
@@ -475,12 +596,17 @@ def departure(day: date, slot: int | None = Query(None, ge=0, le=95), gate: str 
     lanes = engine.history.counts.get("lanes", {}).get("exit", {})
     names = engine.gates if gate == "all" else [gate]
     capacity = sum(sum(lane["p99"] for lane in lanes.get(name, []) if not lane["lane"].startswith("정산")) for name in names)
+    if app.state.gate_totals:
+        exit_totals = app.state.gate_totals.get("exit", {})
+        capacity = sum(exit_totals.get(name, {}).get("peak", 0) for name in names)
     peak_exits = int(window["exits"].max()) if len(window) else 0
     clear_at = released[0] if first and len(released) else None
     next_entries = int(window["entries"].sum())
     advice = []
     if clear_at is not None:
         advice.append(f"출차 관리 인력은 {clear_at.strftime('%H:%M')}까지 유지 (잔류 10% 이하 도달)")
+        if clear_at >= kst(day) + pd.Timedelta(hours=22):
+            advice.append("야간까지 출차가 이어질 전망입니다. 운영 종료 시각과 출구 개방 시간을 함께 검토하세요.")
     if capacity and peak_exits > capacity * 0.9:
         advice.append(f"15분 최대 출차 {peak_exits}대가 관측 처리량 {capacity}대의 90%를 넘어 추가 출차로 운영 검토")
     elif capacity:

@@ -51,8 +51,9 @@ def kst(value):
 
 
 def gate(value):
-    match = GATE.search(str(value))
-    label = re.sub(r"\s+", "", match[0]) if match else ""
+    text = str(value).strip()
+    match = GATE.search(text)
+    label = re.sub(r"\s+", "", match[0] if match else f"{text}문")
     return label if label in GATES else "기타"
 
 
@@ -131,26 +132,38 @@ def lane_name(value):
     return "정산(CMB)" if match[0] == "CMB" else f"{match[1]} #{match[2]}"
 
 
+def throughput(values):
+    values = np.sort(np.array(values))
+    return {"p95": int(np.percentile(values, 95)), "p99": int(np.percentile(values, 99)),
+            "peak": int(round(values[-10:].mean())), "max": int(values[-1]), "active_quarters": int(len(values))}
+
+
 def lane_summary(counter, gates):
     """차로별 15분 처리 대수 분포. 관측 최대값은 처리 능력의 하한으로 본다."""
     by_lane = defaultdict(list)
     for (_, gate_label, lane), value in counter.items():
-        by_lane[gate_label, lane].append(value)
+        if lane is not None:
+            by_lane[gate_label, lane].append(value)
     result = {}
     for gate_label in gates:
         lanes = []
         for (owner, lane), values in sorted(by_lane.items()):
-            if owner != gate_label or lane is None:
+            if owner != gate_label:
                 continue
-            values = np.sort(np.array(values))
-            lanes.append({"lane": lane, "p95": int(np.percentile(values, 95)), "p99": int(np.percentile(values, 99)),
-                          "peak": int(round(values[-10:].mean())), "max": int(values[-1]),
-                          "active_quarters": int(len(values))})
+            lanes.append({"lane": lane, **throughput(values)})
         result[gate_label] = lanes
     return result
 
 
-CACHE_VERSION = 3
+def gate_throughput(counter, dates):
+    values = defaultdict(list)
+    for (stamp, gate_label), count in counter.items():
+        if stamp.date() in dates:
+            values[gate_label].append(count)
+    return {name: throughput(counts) for name, counts in sorted(values.items())}
+
+
+CACHE_VERSION = 5
 
 
 def history_cache_key(path, year):
@@ -274,12 +287,14 @@ def read_history(path, year=DEFAULT_YEAR):
     series = pd.concat(frames).sort_index()
     series.index.name = "time"
     counts.update({"observed_days": len(seen_days), "usable_days": len(dates)})
+    used_days = set(dates)
     minutes = np.array(durations) if durations else np.array([0.0])
     return History(
         series[pd.Index(series.index.date).isin(dates)],
         dates,
         {**counts, "start": min(seen_days).isoformat(), "end": max(seen_days).isoformat(),
          "lanes": {"exit": lane_summary(exit_lanes, gates), "entry": lane_summary(entry_lanes, gates)},
+         "gate_throughput": {"exit": gate_throughput(exits, used_days), "entry": gate_throughput(arrivals, used_days)},
          "stay_minutes": {"median": round(float(np.median(minutes)), 1), "p90": round(float(np.percentile(minutes, 90)), 1)},
          "coverage": coverage, "year": year, "calendar_days": total_days,
          "full_year": set(dates) == calendar,

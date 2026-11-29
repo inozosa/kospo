@@ -26,7 +26,7 @@ LIVE_URL = "https://www.ksponco.or.kr/online/main/parkingorsApi.do?apiKey=PARKIN
 PUBLIC_PORTAL = "https://www.data.go.kr"
 EVENTS_ROOT = "https://www.ksponco.or.kr/olympicpark/eventInfo"
 EVENTS_LIST = f"{EVENTS_ROOT}/eventInfoList?mid=a20301010100"
-EVENT_COLUMNS = ("event_id", "name", "venue", "first_day", "last_day", "time_text", "url")
+EVENT_COLUMNS = ("event_id", "name", "venue", "first_day", "last_day", "time_text", "published_at", "url")
 # 문화공공데이터광장(KCISA)에 한국체육산업개발이 개방한 API. 호출 한도는 5초당 1회.
 KCISA = "https://api.kcisa.kr/openapi"
 KCISA_INOUT = "API_CPM_008"     # 올림픽공원 2025 입출차정보 (공공데이터포털 15159093)
@@ -445,7 +445,7 @@ def public_event_month(month):
                 continue
             yield {"event_id": identifier, "name": html.unescape(item["title"]).strip(),
                    "venue": html.unescape(item["plc"]).strip(), "first_day": start, "last_day": end,
-                   "time_text": html.unescape(item["tm"] or "").strip(),
+                   "time_text": html.unescape(item["tm"] or "").strip(), "published_at": item.get("regDate") or "",
                    "url": f"{EVENTS_ROOT}/eventInfoView.es?mid=a20301010100&evtSeq={identifier}"}
 
 

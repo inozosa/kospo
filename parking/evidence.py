@@ -1,6 +1,7 @@
 import pandas as pd
 
 from .data import RAW, optional_csv
+from .events import venue_name
 
 FACILITIES_URL = "https://www.ksponco.or.kr/olympicpark/parkingInfo?mid=a20111000000"
 FACILITIES = (
@@ -41,7 +42,22 @@ def evidence(root=RAW):
         counts = rows["혼잡도"].value_counts()
         zone_counts.append({"zone": zone, "clear": int(counts.get("원활", 0)),
                             "busy": int(counts.get("혼잡", 0)), "full": int(counts.get("만차", 0))})
-    return {"monthly": monthly_rows, "july": july_summary, "congestion_zones": zone_counts,
+    rental = optional_csv("rental.csv", ["FCLTY_NM", "RENTLSPCE_BEGIN_DE", "REQST_EVENT_NMPR_CO", "EXCCLC_EVENT_NMPR_CO"], root)
+    rental_rows = []
+    if not rental.empty:
+        starts = pd.to_datetime(rental["RENTLSPCE_BEGIN_DE"], format="%Y%m%d", errors="coerce")
+        rental = rental.loc[starts.dt.year == 2025].copy()
+        rental["venue"] = rental["FCLTY_NM"].map(venue_name)
+        for venue, rows in rental.groupby("venue"):
+            audience = {}
+            for field, column in (("requested", "REQST_EVENT_NMPR_CO"), ("settled", "EXCCLC_EVENT_NMPR_CO")):
+                values = pd.to_numeric(rows[column], errors="coerce")
+                values = values[values > 0]
+                audience[field] = int(round(values.median())) if len(values) else None
+                audience[f"{field}_count"] = len(values)
+            rental_rows.append({"venue": venue, "records": len(rows), **audience})
+        rental_rows.sort(key=lambda row: (-row["records"], row["venue"]))
+    return {"monthly": monthly_rows, "july": july_summary, "congestion_zones": zone_counts, "rental": rental_rows,
             "facilities": [{"zone": zone, "venue": venue, "capacity": capacity, "gate": gate}
                            for zone, venue, capacity, gate in FACILITIES],
             "facility_source": FACILITIES_URL}

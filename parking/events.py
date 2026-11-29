@@ -170,19 +170,23 @@ class EventBook:
     def _calendar(root):
         path = root / "events_public.csv"
         if not path.exists():
-            return pd.DataFrame(columns=["event_id", "name", "venue", "raw_venue", "first_day", "last_day", "time_text", "url"])
+            return pd.DataFrame(columns=["event_id", "name", "venue", "raw_venue", "first_day", "last_day", "time_text", "url",
+                                         "published_at"])
         frame = pd.read_csv(path, encoding=encoding(path), dtype=str).fillna("")
         frame["raw_venue"] = frame["venue"]
         frame["venue"] = frame["venue"].map(venue_name)
         frame["first_day"] = pd.to_datetime(frame["first_day"]).dt.date
         frame["last_day"] = pd.to_datetime(frame["last_day"]).dt.date
+        published = frame.get("published_at", pd.Series("", index=frame.index))
+        fallback = pd.Timestamp(path.stat().st_mtime, unit="s", tz="UTC").tz_convert(KST)
+        frame["published_at"] = pd.to_datetime(published, format="mixed", errors="coerce").dt.tz_localize(KST).fillna(fallback)
         return frame
 
     @staticmethod
     def _linked(root):
         path = root / "linked_2025.csv"
         if not path.exists():
-            return pd.DataFrame(columns=["performances", "performance_count", "audience"])
+            return pd.DataFrame(columns=["performances", "performance_count", "audience", "names"])
         frame = pd.read_csv(path, encoding=encoding(path), dtype={"performances": str}).fillna({"performances": ""})
         frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("timestamp"))).tz_localize(KST)
         frame = frame[~frame.index.duplicated(keep="last")].sort_index()
@@ -193,6 +197,7 @@ class EventBook:
     def _match_shows(self):
         self.show_venue, self.show_event, audience = {}, {}, defaultdict(list)
         calendar = self.calendar
+        observations = {}
         for stamp, row in self.linked[self.linked["performance_count"] > 0].iterrows():
             day = stamp.date()
             active = calendar[(calendar["first_day"] <= day) & (calendar["last_day"] >= day)]
@@ -200,14 +205,17 @@ class EventBook:
                 key = norm(name)
                 if row["performance_count"] == 1:
                     audience[key].append(int(row["audience"]))
-                if key in self.show_venue or active.empty:
-                    continue
-                scores = [(SequenceMatcher(None, key, norm(other)).ratio(), index)
-                          for index, other in zip(active.index, active["name"])]
-                score, index = max(scores)
-                if score >= 0.45 or norm(active.at[index, "name"]).startswith(key[:8]):
-                    self.show_venue[key] = active.at[index, "venue"]
-                    self.show_event[key] = active.at[index, "event_id"]
+                if key not in self.show_venue and not active.empty:
+                    scores = [(SequenceMatcher(None, key, norm(other)).ratio(), index)
+                              for index, other in zip(active.index, active["name"])]
+                    score, index = max(scores)
+                    if score >= 0.45 or norm(active.at[index, "name"]).startswith(key[:8]):
+                        self.show_venue[key] = active.at[index, "venue"]
+                        self.show_event[key] = active.at[index, "event_id"]
+                if row["audience"] > 0:
+                    estimate = int(row["audience"]) / row["performance_count"]
+                    observations.setdefault((day, key), (self.show_venue.get(key), estimate))
+        self.audience_history = tuple((day, key, venue, count) for (day, key), (venue, count) in observations.items())
         self.show_audience = {key: float(np.median(values)) for key, values in audience.items()}
         for key in {norm(name) for names in self.linked["names"] for name in names} - set(self.show_audience):
             rows = self.linked[[key in map(norm, names) for names in self.linked["names"]]]
@@ -241,12 +249,23 @@ class EventBook:
                             "block_hours": int(self.block_hours)}
 
     # ----- 캘린더 회차 -----
-    def calendar_sessions(self, first_day, last_day):
+    def calendar_sessions(self, first_day, last_day, issued=None):
         rows = []
         calendar = self.calendar[(self.calendar["first_day"] <= last_day) & (self.calendar["last_day"] >= first_day)]
+        show_audience, venue_audience, default_audience = self.show_audience, self.venue_audience, self.default_audience
+        if issued is not None and not calendar.empty:
+            calendar = calendar[calendar["published_at"] <= issued]
+            previous_shows, previous_venues, counts = defaultdict(list), defaultdict(list), []
+            for day, key, venue, count in self.audience_history:
+                if day < issued.date():
+                    previous_shows[key].append(count)
+                    if venue:
+                        previous_venues[venue].append(count)
+                    counts.append(count)
+            show_audience = {key: np.median(values) for key, values in previous_shows.items()}
+            venue_audience = {key: np.median(values) for key, values in previous_venues.items()}
+            default_audience = np.median(counts) if counts else 0
         for event in calendar.itertuples(index=False):
-            if self.venues_in_scope and event.venue not in self.venues_in_scope:
-                continue
             plan = sessions(event.time_text, event.first_day, event.last_day)
             parsed = bool(plan)
             if not plan and (event.last_day - event.first_day).days <= 7:
@@ -256,7 +275,7 @@ class EventBook:
                     plan[day] = [FALLBACK_START[day.weekday() >= 5 or day.isoformat() in self.holidays]]
                     day += timedelta(days=1)
             key = norm(event.name)
-            audience = self.show_audience.get(key) or self.venue_audience.get(event.venue) or self.default_audience
+            audience = show_audience.get(key) or venue_audience.get(event.venue) or default_audience
             for day, clocks in plan.items():
                 if not (first_day <= day <= last_day):
                     continue
@@ -303,17 +322,36 @@ class EventBook:
         return frame
 
     # ----- 모델 입력 -----
-    def features(self, index, gates):
+    def features(self, index, gates, issued=None):
         hours = index.floor("h")
-        table = self.hourly.reindex(hours)
+        first, last = index.min().floor("D"), index.max().ceil("D") + pd.Timedelta(days=1)
+        hourly = self.hourly
+        spans = None
+        if issued is not None:
+            planned = self.calendar_sessions((first - pd.Timedelta(days=1)).date(), last.date(), issued)
+            hourly = pd.DataFrame(columns=["count", "audience", "gates"])
+            if not planned.empty:
+                span_hours = defaultdict(lambda: {"count": 0, "audience": 0.0, "gates": defaultdict(float)})
+                spans = []
+                for item in planned.itertuples(index=False):
+                    spans.append((item.start, item.start + pd.Timedelta(hours=3)))
+                    for offset in range(LINKED_BLOCK_HOURS):
+                        hour = item.start.floor("h") + pd.Timedelta(hours=LINKED_OFFSET_HOURS + offset)
+                        row = span_hours[hour]
+                        row["count"] += 1
+                        row["audience"] += item.audience
+                        if item.gate:
+                            row["gates"][item.gate] += item.audience
+                hourly = pd.DataFrame.from_dict(span_hours, orient="index")
+        table = hourly.reindex(hours)
         count = table["count"].fillna(0).to_numpy(dtype=float)
         audience = table["audience"].fillna(0).to_numpy(dtype=float)
         frame = pd.DataFrame({"event_count": count, "event_audience": audience}, index=index)
         days = pd.Index(index.date)
         frame["event_day_audience"] = pd.Series(audience, index=index).groupby(days).transform("max").to_numpy()
-        active = self.hourly.index[self.hourly["count"] > 0] if not self.hourly.empty else pd.DatetimeIndex([], tz=KST)
-        first, last = index.min().floor("D"), index.max().ceil("D") + pd.Timedelta(days=1)
-        spans = blocks(active[(active >= first - pd.Timedelta(hours=12)) & (active < last)])
+        if spans is None:
+            active = hourly.index[hourly["count"] > 0] if not hourly.empty else pd.DatetimeIndex([], tz=KST)
+            spans = blocks(active[(active >= first - pd.Timedelta(hours=12)) & (active < last)])
         times = index.as_unit("ns").asi8
         until_next, since_last = np.full(len(index), 12.0), np.full(len(index), 12.0)
         for start, end in spans:
@@ -331,17 +369,19 @@ class EventBook:
             near[gate] = np.array([value.get(gate, 0.0) if isinstance(value, dict) else 0.0 for value in gate_table])
         return frame, near
 
-    def day_events(self, first_day, last_day):
+    def day_events(self, first_day, last_day, issued=None):
         """화면 표시용 공연 목록. 연계 데이터 기간은 실적, 이후는 캘린더 회차와 추정 관람객."""
         shown = []
-        sessions_frame = self.calendar_sessions(first_day, last_day)
+        sessions_frame = self.calendar_sessions(first_day, last_day, issued)
         for item in sessions_frame.itertuples(index=False):
             stamp = item.start.floor("h") + pd.Timedelta(hours=self.offset_hours)
             observed = stamp in self.linked_hours
             shown.append({"name": item.name, "venue": item.venue, "gate": item.gate, "start": item.start.isoformat(),
-                          "audience": int(item.audience), "audience_source": "2025 실적 기반 추정",
+                          "end": (item.start + pd.Timedelta(hours=3)).isoformat(), "end_estimated": True,
+                          "audience": int(item.audience) if item.audience else None,
+                          "audience_source": "2025 실적 기반 추정" if item.audience else "관람객 자료 없음",
                           "time_parsed": bool(item.time_parsed), "url": item.url, "observed_period": observed})
-        if not shown and not self.linked.empty:
+        if issued is None and not shown and not self.linked.empty:
             day = first_day
             while day <= last_day:
                 rows = self.linked[(self.linked.index.date == day) & (self.linked["performance_count"] > 0)]

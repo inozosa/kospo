@@ -18,6 +18,7 @@ from lightgbm import LGBMRegressor
 from .calendar import holidays as load_holidays
 from .data import GATES, KST, PROCESSED, RAW, TARGETS, kst, optional_csv
 from .events import EventBook
+from .weather import ARCHIVE, FEATURES as WEATHER_FEATURES, WeatherBook
 
 MODEL_NAMES = {"xgb": "XGBoost", "lgb": "LightGBM", "previous_day": "전일 기준",
                "previous_week": "전주 기준", "sarimax": "SARIMAX"}
@@ -30,14 +31,21 @@ GROUPS = {
     "event_gate_audience": "인근 공연장 관람객", "event_count": "동시 개최 공연 수",
     "event_in_hours": "공연 시작까지 남은 시간", "event_ended_hours": "공연 종료 후 경과 시간",
     "lead_days": "예측 발행 간격", "carry_remaining": "최근 주차 패턴 (전일)",
+    "month": "계절", "day_of_month": "달력 날짜", "capacity": "출입구 수용 대수",
+    "last_15m_remaining": "최근 15분 재차량", "last_hour_remaining": "최근 1시간 재차량",
+    "last_hour_entries": "최근 1시간 입출차", "last_hour_exits": "최근 1시간 입출차",
+    "recent_remaining_change": "최근 재차량 변화",
+    **dict(zip(WEATHER_FEATURES, ("기온 예보", "강수 예보", "습도 예보", "풍속 예보"))),
     **{f"lag_day_{target}": "최근 주차 패턴 (전일)" for target in TARGETS},
     **{f"lag_week_{target}": "지난주 같은 요일 패턴" for target in TARGETS},
 }
 FEATURES = ["slot", "dow", "weekend", "holiday", "day_off", "next_off", "year_sin", "year_cos", "gate_id",
             "event_audience", "event_day_audience", "event_gate_audience", "event_count",
             "event_in_hours", "event_ended_hours", "lead_days", "carry_remaining",
+            "month", "day_of_month", "capacity", "last_15m_remaining", "last_hour_remaining",
+            "last_hour_entries", "last_hour_exits", "recent_remaining_change", *WEATHER_FEATURES,
             *[f"lag_day_{target}" for target in TARGETS], *[f"lag_week_{target}" for target in TARGETS]]
-ENGINE_VERSION = 12
+ENGINE_VERSION = 14
 # 트리 모델의 학습 대상: "none"은 값 자체, 나머지는 기준 패턴 대비 변화량(잔차)을 학습한다.
 RESIDUAL = "lag_day"
 # True면 1일 전·7일 전 발행 조건별로 모델을 따로 학습한다.
@@ -57,7 +65,8 @@ def classification(actual, predicted):
     hit = int((actual & predicted).sum())
     precision = hit / predicted.sum() if predicted.sum() else None
     recall = hit / actual.sum() if actual.sum() else None
-    f1 = 2 * precision * recall / (precision + recall) if precision and recall else None
+    positives = actual.sum() + predicted.sum()
+    f1 = 2 * hit / positives if positives else None
     return {"actual_slots": int(actual.sum()), "predicted_slots": int(predicted.sum()),
             "precision": None if precision is None else round(precision, 3),
             "recall": None if recall is None else round(recall, 3), "f1": None if f1 is None else round(f1, 3),
@@ -71,6 +80,7 @@ class Context:
         self.root = root
         self.holidays = load_holidays(root)
         self.events = EventBook(root, self.holidays)
+        self.weather = WeatherBook(root)
         self.public_schedule = optional_csv(
             "events_public.csv", ["name", "venue", "first_day", "last_day", "time_text", "url"], root,
         )
@@ -89,6 +99,7 @@ class Context:
                              or (day + timedelta(days=1)).isoformat() in self.holidays for day in days])
         return pd.DataFrame({
             "slot": index.hour * 4 + index.minute // 15, "dow": index.dayofweek,
+            "month": index.month, "day_of_month": index.day,
             "weekend": (index.dayofweek >= 5).astype(int),
             "holiday": [int(day.isoformat() in self.holidays) for day in days],
             "day_off": off.astype(int), "next_off": next_off.astype(int),
@@ -98,7 +109,7 @@ class Context:
 
     def fingerprint(self):
         parts = [f"{name}:{(self.root / name).stat().st_mtime_ns}" for name in
-                 ("linked_2025.csv", "events_public.csv", "holidays.csv") if (self.root / name).exists()]
+                 ("linked_2025.csv", "events_public.csv", "holidays.csv", ARCHIVE) if (self.root / name).exists()]
         return "|".join(parts)
 
 
@@ -116,7 +127,7 @@ class Engine:
         cutoff = max(2, int(len(self.days) * 0.75))
         self.train_days, self.validation_days = self.days[:cutoff], self.days[cutoff:]
         self.evaluation_train_days, self.final_train_days = len(self.train_days), len(self.days)
-        self.capacity = self._capacity(frame)
+        self.capacity = self._capacity(frame[pd.Index(frame.index.date).isin(self.train_days)])
         self.features = list(FEATURES)
 
         log(f"학습 자료 구성: 평가 학습 {len(self.train_days)}일 · 평가 {len(self.validation_days)}일")
@@ -125,7 +136,7 @@ class Engine:
         for horizon in HORIZONS:
             holdout[horizon] = self._dataset(self.validation_days, self.day_set, (horizon,), meta=True)
         self.validation, self.selected, self.recommended, self.models = {}, {}, {}, {}
-        self.validation_by_horizon, self.recommended_by_horizon = {}, {}
+        self.validation_by_horizon, self.recommended_by_horizon, self.selected_by_horizon = {}, {}, {}
         predictions = {horizon: {} for horizon in HORIZONS}
         for target in TARGETS:
             candidates = self._candidates()
@@ -149,6 +160,7 @@ class Engine:
             for horizon in HORIZONS:
                 ranked = self.validation_by_horizon[horizon][target]
                 self.recommended_by_horizon.setdefault(horizon, {})[target] = min(ranked, key=lambda key: ranked[key]["mae"])
+                self.selected_by_horizon.setdefault(horizon, {})[target] = min(("xgb", "lgb"), key=lambda key: ranked[key]["mae"])
 
         x, y, meta = holdout[1]
         self.holdout = pd.DataFrame({"time": meta["time"].to_numpy(), "gate": meta["gate"].to_numpy()})
@@ -169,9 +181,12 @@ class Engine:
         self.importance = self._importance(holdout[1][0])
 
         log("전체 날짜로 최종 학습")
+        self.capacity = self._capacity(frame)
         full_x, full_y = self._dataset(self.days, self.day_set, HORIZONS)
         for target in TARGETS:
-            self.models[target] = self._fit(self.selected[target], full_x, full_y[target], target)
+            methods = {h: self.selected_by_horizon[h][target] for h in HORIZONS}
+            fitted = {method: self._fit(method, full_x, full_y[target], target) for method in set(methods.values())}
+            self.models[target] = {h: fitted[method][h] for h, method in methods.items()}
 
     def _fit(self, method, x, y, target):
         """발행 조건별(또는 공통) 모델. 반환값은 {발행 간격: 모델}."""
@@ -243,11 +258,11 @@ class Engine:
             previous = week
         return previous, week, analog, stale
 
-    def _day_features(self, day, known, horizon=None):
+    def _day_features(self, day, known, issued, horizon=None):
         index = pd.date_range(kst(day), periods=96, freq="15min")
         base = self.context.calendar(index)
-        events, near = self.context.events.features(index, self.gates)
-        base = pd.concat([base, events], axis=1)
+        events, near = self.context.events.features(index, self.gates, issued)
+        base = pd.concat([base, events, self.context.weather.features(index, issued)], axis=1)
         previous, week, analog, stale = self.references(day, known)
         latest = max((item for item in known if item < day), default=None)
         lead = min(7, (day - latest).days) if latest else 7
@@ -256,12 +271,19 @@ class Engine:
         lag_week = self.cube[week] if week in self.cube else lag_day
         # 기준일 자정 직전 재차량 (장기 주차 수준). 1일 전 예측에서는 예측 전날 23:45 실측이다.
         carry = lag_day[-1, :, TARGETS.index("remaining")]
+        recent = self.cube.get(latest, lag_day)
         blocks = []
         for position, gate in enumerate(self.gates):
             block = base.copy()
             block["gate_id"] = GATES.index(gate)
             block["event_gate_audience"] = near[gate]
             block["carry_remaining"] = carry[position]
+            block["capacity"] = self.capacity[gate]
+            block["last_15m_remaining"] = recent[-1, position, 2]
+            block["last_hour_remaining"] = recent[-4, position, 2]
+            block["last_hour_entries"] = recent[-4:, position, 0].mean()
+            block["last_hour_exits"] = recent[-4:, position, 1].mean()
+            block["recent_remaining_change"] = recent[-1, position, 2] - recent[-4, position, 2]
             for t, target in enumerate(TARGETS):
                 block[f"lag_day_{target}"] = lag_day[:, position, t]
                 block[f"lag_week_{target}"] = lag_week[:, position, t]
@@ -278,7 +300,8 @@ class Engine:
                 known = {item for item in available if item <= day - timedelta(days=horizon)}
                 if not known:
                     continue
-                features, _ = self._day_features(day, known, horizon)
+                issued = kst(day - timedelta(days=horizon - 1)) - pd.Timedelta(seconds=1)
+                features, _ = self._day_features(day, known, issued, horizon)
                 actual = self.cube[day]
                 xs.append(features.drop(columns="gate"))
                 ys.append(pd.DataFrame({target: actual[:, :, t].T.reshape(-1) for t, target in enumerate(TARGETS)}))
@@ -328,7 +351,9 @@ class Engine:
             predicted_peak = peaks.apply(lambda g: g.loc[g[f"{method}_remaining"].idxmax(), "time"], include_groups=False)
             gap = (pd.DatetimeIndex(predicted_peak) - pd.DatetimeIndex(actual_peak)).total_seconds() / 60
             result[gate] = {**classification(part["remaining"] >= limit, part[f"{method}_remaining"] >= limit),
-                            "threshold": round(limit), "peak_time_error_median_minutes": round(float(np.median(np.abs(gap))), 1)}
+                            "threshold": round(limit), "peak_time_error_median_minutes": round(float(np.median(np.abs(gap))), 1),
+                            "full": classification(part["remaining"] >= self.capacity[gate],
+                                                   part[f"{method}_remaining"] >= self.capacity[gate])}
         return result
 
     def _cumulative_check(self):
@@ -392,12 +417,22 @@ class Engine:
              else self.cube[day][:, :, t].sum(axis=1).reshape(24, 4)[:, -1]) for day in span])
             for t, target in enumerate(TARGETS)}
         calendar = self.context.calendar(index)
-        events, _ = self.context.events.features(index, [])
+        fitted_context = []
+        for _, batch in pd.Series(index, index=index).groupby(index.date):
+            hours = pd.DatetimeIndex(batch.array)
+            issued = hours[0] - pd.Timedelta(seconds=1)
+            events, _ = self.context.events.features(hours, [], issued)
+            fitted_context.append(pd.concat([events, self.context.weather.features(hours, issued)], axis=1))
+        inputs = pd.concat(fitted_context)
         exog = pd.get_dummies(index.hour, prefix="h", drop_first=True, dtype=float)
         exog.index = index
         exog["day_off"] = calendar["day_off"].to_numpy(dtype=float)
-        exog["audience"] = events["event_audience"].to_numpy() / 10000
+        exog["audience"] = inputs["event_audience"].to_numpy() / 10000
         split = (span.index(last_train) + 1) * 24
+        for label in WEATHER_FEATURES:
+            values = inputs[label]
+            center = values.iloc[:split].median() if values.iloc[:split].notna().any() else 0
+            exog[label] = (values.fillna(center) - center) / max(values.iloc[:split].std() or 0, 1) if values.iloc[:split].notna().sum() > 1 else 0
         result = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -428,7 +463,7 @@ class Engine:
             same_days[target] = {method: metrics(hourly[target], hourly[f"{method}_{target}"])
                                  for method in ("previous_day", "previous_week", "xgb", "lgb")}
         return {"status": "evaluated" if result else "did_not_converge", "scope": "시간별 전체 출입구 합계 · 1일 전 롤링",
-                "metrics": result, "order": "SARIMAX(2,0,0) + 시간대·휴일·공연 관람객",
+                "metrics": result, "order": "SARIMAX(2,0,0) + 시간대·휴일·공연 관람객 추정·기상 예보",
                 "train": [days[0].isoformat(), last_train.isoformat()],
                 "test": [test_days[0].isoformat(), test_days[-1].isoformat()],
                 "gap_days": len(span) - len(days), "same_days": same_days}
@@ -450,7 +485,8 @@ class Engine:
         return self.importance[target]
 
     def _contributions(self, target, frame, lead=1):
-        model, method = self.models[target][1 if lead <= 1 else 7], self.selected[target]
+        horizon = 1 if lead <= 1 else 7
+        model, method = self.models[target][horizon], self.selected_by_horizon[horizon][target]
         if method == "xgb":
             return model.get_booster().predict(xgb.DMatrix(frame[self.features]), pred_contribs=True)
         return model.booster_.predict(frame[self.features], pred_contrib=True)
@@ -462,9 +498,10 @@ class Engine:
 
     def forecast_day(self, day, issued):
         known = self.known_for(day, issued)
-        key = (day, max(known) if known else None)
-        if key not in self._cache:
-            features, info = self._day_features(day, known)
+        key = (day, issued)
+        result = self._cache.get(key)
+        if result is None:
+            features, info = self._day_features(day, known, issued)
             x = features.drop(columns="gate")[self.features]
             predictions = pd.DataFrame(
                 {target: self._predict(self.models[target], x, target, info["lead"]).round().astype(int)
@@ -477,8 +514,9 @@ class Engine:
                                                  index=x.index)
             if len(self._cache) > 256:
                 self._cache.clear()
-            self._cache[key] = (predictions, x, baselines, info)
-        return self._cache[key]
+            result = predictions, x, baselines, info
+            self._cache[key] = result
+        return result
 
     def forecast(self, day, days=1, issued=None, method="recommended"):
         cutoff = issued or kst(day)
@@ -499,7 +537,7 @@ class Engine:
         최근 4주 안에 같은 요일 관측이 없는 날(데이터 범위 밖)은 전일·전주 기준이 평가된 조건이 아니므로
         달력·계절·공연 일정을 함께 쓰는 AI 모델을 쓴다."""
         if stale:
-            return dict(self.selected)
+            return self.selected_by_horizon[1 if lead <= 1 else 7]
         return self.recommended_by_horizon[1 if lead <= 1 else 7]
 
     def reference_info(self, day, issued):
@@ -507,6 +545,7 @@ class Engine:
         return {"previous": info["previous"].isoformat() if info["previous"] else None,
                 "week": info["week"].isoformat() if info["week"] else None,
                 "analog": info["analog"], "stale": info["stale"], "lead_days": info["lead"],
+                "ai_methods": {target: MODEL_NAMES[name] for target, name in self.selected_by_horizon[1 if info["lead"] <= 1 else 7].items()},
                 "methods": {target: MODEL_NAMES[name] for target, name in self.method_for(info["lead"], info["stale"]).items()}}
 
     def explain(self, day, gate, slot, target, issued):
@@ -521,7 +560,7 @@ class Engine:
         capacity = self.capacity.get(gate) or None
         anchor = float(self.anchor(observation, target)[0])
         return {
-            "model": MODEL_NAMES[self.selected[target]], "anchor": round(anchor, 2),
+            "model": MODEL_NAMES[self.selected_by_horizon[1 if info["lead"] <= 1 else 7][target]], "anchor": round(anchor, 2),
             "anchor_label": {"none": None, "lag_day": "전일 같은 시각", "lag_week": "지난주 같은 요일·시각"}.get(self.residual, "전일·전주 같은 시각 평균"),
             "base": round(anchor + float(contribution[-1]), 2),
             "raw": round(anchor + float(sum(contribution)), 2), "capacity": capacity,
@@ -529,6 +568,8 @@ class Engine:
             "time": predictions.index[index].isoformat(),
             "inputs": {"event_audience": float(observation["event_audience"].iloc[0]),
                        "event_count": float(observation["event_count"].iloc[0]),
+                       "weather": {name: float(observation[name].iloc[0]) if pd.notna(observation[name].iloc[0]) else None
+                                   for name in WEATHER_FEATURES},
                        "day_off": int(observation["day_off"].iloc[0])},
             "factors": [{"label": name, "value": round(value, 2),
                          "percent": round(value / capacity * 100, 1) if capacity and target == "remaining" else None}

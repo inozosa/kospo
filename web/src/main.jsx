@@ -183,7 +183,7 @@ function EventList({ events, empty = '조회 기간 내 확인된 공연 없음'
   return <div className="context-list">{events.map(event => <div key={event.name + event.start}><CalendarDays size={17} /><span>
     <strong>{event.url ? <a className="source-link" href={event.url} target="_blank" rel="noreferrer">{event.name}</a> : event.name}</strong>
     <small>{event.venue}{event.gate ? ` · 인근 ${event.gate}` : ''} · {dateAndTime(event.start)} 시작{event.time_parsed === false && event.url ? ' (시각 미상·기본값)' : ''}</small>
-    <small>관람객 {number(event.audience)}명 · {event.audience_source}</small>
+    <small>{event.audience == null ? event.audience_source : `관람객 ${number(event.audience)}명 · ${event.audience_source}`}</small>
   </span></div>)}</div>
 }
 
@@ -224,7 +224,7 @@ function ShiftTable({ shifts, crews }) {
 function Comparison({ rows }) {
   return <div className="table-scroll"><table><thead><tr><th>운영안</th><th>최대 점유율</th><th>혼잡 지속</th><th>점유율 불균형</th>
     <th>초과 차량</th><th>미처리 출차</th><th>인력 부족</th><th>투입 인시</th><th>이동 차량</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.plan}><td>{row.plan}</td><td>{row.max_percent}%</td><td>{row.busy_minutes}분</td>
+    <tbody>{rows.map(row => <tr key={row.plan}><td>{row.plan}</td><td>{row.max_percent == null ? '—' : `${row.max_percent}%`}</td><td>{row.busy_minutes}분</td>
       <td>{row.imbalance}%p</td><td>{number(row.max_overflow)}대</td><td>{number(row.max_backlog)}대</td>
       <td>{number(row.staff_shortfall)}명·구간</td><td>{number(row.staff_hours)}시간</td><td>{number(row.moved)}대</td></tr>)}</tbody></table></div>
 }
@@ -244,18 +244,19 @@ function Overview({ status, day, navigate }) {
     {data && <>
       {data.retrospective && <Notice>{day}의 하루 전 발행 예측을 재현합니다. 관측값은 보고서와 모델 평가에서 비교할 수 있습니다.</Notice>}
       <div className="stats">
-        <Stat icon={Radio} label="실시간 주차 (동2·남2·북2)" value={live?.total} tone="green"
+        <Stat icon={Radio} label="실시간 합계 (동2·남2·북2)" value={live?.total} tone="green"
           detail={live?.available ? `${time(live.fetched_at)} 기준 · 출차 기록 없는 장기주차 포함 가능` : '수신 대기'} />
         <Stat icon={ArrowDownRight} label="예상 입차" value={data.summary.entry_total} detail={`입차 집중 ${time(data.summary.peak_entry_time)} · 15분 최대 ${number(data.summary.peak_entries)}대`} />
         <Stat icon={ArrowUpRight} label="예상 출차" value={data.summary.exit_total} tone="violet" detail={`출차 집중 ${time(data.summary.peak_exit_time)} · 15분 최대 ${number(data.summary.peak_exits)}대`} />
         <Stat icon={Gauge} label="최대 점유율" value={worst ? `${Math.round(worst.peak_percent)}` : null} unit="%" tone="amber"
           detail={worst ? `${worst.gate} ${time(worst.peak_time)} · ${worst.full_at ? `만차 예상 ${time(worst.full_at)}` : worst.busy_windows.length ? `혼잡 ${windowText(worst.busy_windows)}` : '혼잡 기준 미만'}` : '—'} />
       </div>
+      {day === status.today && <ShortTerm live={live} thresholds={thresholds} />}
       <div className="split">
-        <Card title="출입구별 혼잡 전망" detail={`점유율 = 예상 잔류 차량 ÷ 기준 수용 대수 · 혼잡 ${thresholds.busy}% · 만차 ${thresholds.full}%`}
+        <Card title="출입구별 혼잡 전망" detail={`15분 재차량 추정 · 혼잡 ${thresholds.busy}% · 만차 ${thresholds.full}%`}
           action={<button className="text-button" onClick={() => navigate('forecast')}>상세 예측 <ChevronRight size={15} /></button>}>
           <GateOutlook data={{ ...data, by_gate: data.by_gate.filter(row => status.main_gates.includes(row.gate)) }} thresholds={thresholds} />
-          <div className="card-footnote">기준 수용 대수는 2025년 출입구별 일 최대 재차량의 99 백분위입니다 ({status.main_gates.map(gate => `${gate} ${number(status.capacity[gate])}대`).join(' · ')}). 운영 의사결정 화면에서 바꿀 수 있습니다.</div>
+          <div className="card-footnote">점유율은 예상 잔류 차량을 추정 수용 대수로 나눈 값입니다. 기준은 2025년 출입구별 일 최대 재차량의 99 백분위입니다 ({status.main_gates.map(gate => `${gate} ${number(status.capacity[gate])}대`).join(' · ')}).</div>
         </Card>
         <Card title="오늘의 공연 일정" detail={data.holiday ? `공휴일 · ${data.holiday}` : ['토', '일'].includes(weekdayName(day)) ? '주말' : '평일'}>
           <EventList events={data.events} />
@@ -288,6 +289,38 @@ function Overview({ status, day, navigate }) {
   </>
 }
 
+function ShortTerm({ live, thresholds }) {
+  const nowcast = live?.nowcast
+  const aggregate = live?.aggregate_forecast
+  return <>
+    <Card title="동2·남2·북2문 실시간 단기 예측" detail="공식 사이트와 같은 세 출입구 합계 · 기준 2,200대">
+      {aggregate ? <>
+        <div className="table-scroll"><table><thead><tr><th>예측 구간</th><th>대상 시각</th><th>예상 주차대수</th><th>예상 점유율</th></tr></thead>
+          <tbody>{aggregate.rows.map(row => <tr key={row.at}><td>{row.horizon_minutes}분 후</td><td>{dateAndTime(row.at)}</td>
+            <td>{number(row.total)}대</td><td><Chip percent={row.percent} thresholds={thresholds} /></td></tr>)}</tbody></table></div>
+        <div className="card-footnote">{time(aggregate.anchor)} 예측 기준 · 마지막으로 확인한 공식 합계 {number(aggregate.starting_total)}대 · {aggregate.rows[0].model}</div>
+      </> : <Notice>단기 예측을 만들기 위해 최근 공식 합계를 기다리고 있습니다.</Notice>}
+    </Card>
+    <Card title="기존 실시간 보정과 출입구별 추정" detail="입출차 기록으로 만든 운영 예측">
+    {nowcast ? <>
+      <div className="chart" style={{ height: 220 }}>
+        <ResponsiveContainer width="100%" height="100%"><LineChart data={nowcast.rows} margin={{ left: 12, right: 18 }}>
+          <CartesianGrid vertical={false} stroke="#e8eef5" />
+          <XAxis dataKey="time" tickFormatter={time} /><YAxis />
+          <Tooltip labelFormatter={time} formatter={value => `${number(value)}대`} />
+          <Line dataKey="baseline" name="기본 예측" stroke="#8799af" strokeDasharray="5 4" dot={false} />
+          <Line dataKey="remaining" name="기존 실시간 보정" stroke="#008975" strokeWidth={2.5} dot={false} />
+        </LineChart></ResponsiveContainer>
+      </div>
+      <div className="card-footnote">{time(nowcast.observed_at)} 공식 합계 {number(nowcast.observed)}대 · 15분 전 {number(nowcast.recent['15'])} · 1시간 전 {number(nowcast.recent['60'])}</div>
+    </> : <Notice>최근 10분 안에 수집된 실시간 합계가 필요합니다.</Notice>}
+    {live?.gate_estimates?.length > 0 && <div className="table-scroll"><table><thead><tr><th>출입구</th><th>현재 잔류 추정</th><th>점유율 추정</th></tr></thead>
+      <tbody>{live.gate_estimates.map(row => <tr key={row.gate}><td>{row.gate}</td><td>{number(row.remaining)}대</td>
+        <td><Chip percent={row.percent} thresholds={thresholds} /></td></tr>)}</tbody></table></div>}
+    </Card>
+  </>
+}
+
 function useLive() {
   const [live, setLive] = useState(null)
   useEffect(() => {
@@ -306,6 +339,7 @@ function ForecastPanel({ status, settings, change }) {
   const state = useRequest('/api/forecast?' + params({ day: settings.date, days: settings.days, interval: settings.interval, gate: settings.gate, method: settings.method }))
   const outlook = useRequest('/api/outlook?' + params({ start: status.today, days: 14 }))
   const data = state.data
+  const target = field === 'percent' ? 'remaining' : field
   const chooseDay = (date, days = 1) => change({ date, days })
   const upcoming = new Date(status.today + 'T00:00:00Z').getUTCDay()
   const thresholds = status.thresholds
@@ -330,17 +364,23 @@ function ForecastPanel({ status, settings, change }) {
     {data && <div className={state.loading ? 'updating stack' : 'stack'} aria-busy={state.loading}>
       <Notice>{data.retrospective ? `${data.date} 자정에 발행했다고 가정한 재현 예측입니다. ` : `${dateAndTime(data.issued_at)} 발행 예측입니다. `}
         기준 패턴: 전일 {data.reference.previous || '—'} · 같은 요일 {data.reference.week || '—'}
-        {data.reference.analog ? ' (1년 전 같은 요일 실적)' : data.reference.stale ? ' (가장 최근 같은 요일 실적)' : ''} · 공연 {data.events.length}회차 반영
+        {data.reference.analog ? ' (1년 전 같은 요일 실적)' : data.reference.stale ? ' (가장 최근 같은 요일 실적)' : ''} · 공연 {data.events.length}회차 · 기상 예보 {data.weather?.length ?? 0}시간
         {data.reference.stale ? ' · 학습 데이터 범위 밖 날짜라 AI 모델로 예측합니다.' : ''}</Notice>
       <Card title="시간대별 주차 수요" detail="입출차는 구간 합계, 잔류 차량·점유율은 구간 마지막 값"
         action={<Switch options={LABEL} value={field} set={setField} label="표시 지표" />}>
         <Trend rows={data.rows} field={field} interval={data.interval} range={data.days} thresholds={thresholds} />
         <div className="chart-footer"><span className="legend"><i />{LABEL[field]}</span>
-          <span>{data.interval}분 간격 · {data.method === 'recommended' ? data.reference.methods[field === 'percent' ? 'remaining' : field] : data.method === 'ai' ? status.selected[field === 'percent' ? 'remaining' : field] : METHODS[data.method]}</span></div>
+          <span>{data.interval}분 간격 · {data.method === 'recommended' ? data.reference.methods[target] : data.method === 'ai' ? (data.reference.ai_methods ?? status.selected)[target] : METHODS[data.method]}</span></div>
       </Card>
       <Card title="출입구별 예상 수요와 혼잡 시각" detail="잔류 차량은 입차한 출입구를 기준으로 추정합니다.">
         <GateOutlook data={data} thresholds={thresholds} setGate={gate => change({ gate })} />
       </Card>
+      {!!data.weather?.length && <Card title="예측에 반영한 날씨" detail="발행 시점에 사용 가능한 기온·강수량·습도·풍속">
+        <div className="table-scroll"><table><thead><tr><th>시각</th><th>기온</th><th>강수</th><th>습도</th><th>풍속</th></tr></thead><tbody>
+          {data.weather.filter(row => Number(row.time.slice(11, 13)) % 6 === 0).map(row => <tr key={row.time}><td>{dateAndTime(row.time)}</td>
+            <td>{number(row.weather_temperature)}°C</td><td>{number(row.weather_rain_mm)}mm</td><td>{number(row.weather_humidity)}%</td><td>{number(row.weather_wind)}m/s</td></tr>)}
+        </tbody></table></div>
+      </Card>}
       <div className="split">
         {data.occupancy.length > 0 && <Card title="시간대별 주차장 점유율" detail={data.days > 1 ? '첫날 08~23시 · 1시간 최대값' : '08~23시 · 1시간 최대값'}>
           <OccupancyTable rows={data.occupancy.filter(row => row.time.slice(0, 10) === data.date && Number(row.time.slice(11, 13)) >= 8)} gates={status.main_gates} thresholds={thresholds} />
@@ -385,7 +425,7 @@ function Factors({ status, day }) {
             {data.anchor_label && <span>{data.anchor_label} <strong>{percent ? `${Math.round(data.anchor / data.capacity * 100)}%` : `${number(Math.round(data.anchor))}대`}</strong></span>}
             <span>기준 예측 <strong>{percent ? `${Math.round(data.base / data.capacity * 100)}%` : `${number(Math.round(data.base))}대`}</strong></span>
             <span>최종 예측 <strong>{percent ? `${Math.round(data.prediction / data.capacity * 100)}%` : `${number(data.prediction)}대`}</strong></span>
-            <span>관람객 <strong>{number(data.inputs.event_audience)}명</strong></span><span>동시 공연 <strong>{data.inputs.event_count}개</strong></span></div>
+            <span>관람객 <strong>{data.inputs.event_count && !data.inputs.event_audience ? '자료 없음' : `${number(data.inputs.event_audience)}명`}</strong></span><span>동시 공연 <strong>{data.inputs.event_count}개</strong></span></div>
           <Bars rows={data.factors.filter(item => Math.abs(item.value) >= 0.05).map(item => ({ label: item.label, value: percent ? item.percent : item.value, signed: true }))} unit={percent ? '%p' : '대'} />
           <div className="card-footnote">{data.anchor_label ? `모델은 ${data.anchor_label} 실측에서 출발해 변화량을 예측합니다. 기준 예측은 그 값에 평균 변화량을 더한 값이고, 막대는 이번 예측에서 각 변수가 더하거나 뺀 양입니다. ` : ''}SHAP은 예측에 기여한 정도이며 실제 인과관계를 확정하지 않습니다.</div>
         </div> : <p className="empty">예측 근거를 불러오는 중…</p>}
@@ -407,9 +447,9 @@ function Factors({ status, day }) {
       </div>
       <div className="split even">
         <Card title="월별 혼잡도" detail="계절에 따른 변화"><GroupChart rows={groups.data.month} /></Card>
-        <Card title="날씨에 따른 혼잡도"><Notice>{groups.data.weather} 대회 규정상 한국체육산업개발이 공개한 자료만 사용합니다.</Notice>
-          <div className="card-footnote">요일별 평균 최대 점유율 · {groups.data.weekday.map(row => `${row.label.slice(0, 1)} ${row.peak_percent}%`).join(' · ')}</div></Card>
+        {groups.data.weather?.rain && <Card title="강수 여부에 따른 혼잡도" detail="서울 기상 관측과 입출차 관측이 겹치는 날짜"><GroupTable rows={groups.data.weather.rain} /></Card>}
       </div>
+      {groups.data.weather?.temperature && <Card title="기온대별 혼잡도" detail="서울 일평균 기온 기준"><GroupChart rows={groups.data.weather.temperature} /><GroupTable rows={groups.data.weather.temperature} /></Card>}
     </>}
   </>
 }
@@ -466,6 +506,11 @@ function Evaluation({ status }) {
           <td>{number(row.actual_slots)}</td><td>{number(row.predicted_slots)}</td><td>{row.precision ?? '—'}</td><td>{row.recall ?? '—'}</td>
           <td>{row.f1 ?? '—'}</td><td>{(row.accuracy * 100).toFixed(1)}%</td><td>{row.peak_time_error_median_minutes}분</td></tr>)}</tbody></table></div>
     </Card>
+    <Card title="만차 시간대 판정" detail="추정 기준 수용 대수 100%를 넘은 15분 구간 · 1일 전 예측">
+      <div className="table-scroll"><table><thead><tr><th>출입구</th><th>관측 구간</th><th>예측 구간</th><th>정밀도</th><th>재현율</th><th>정확도</th></tr></thead>
+        <tbody>{Object.entries(scores.congestion).filter(([, row]) => row.full).map(([gate, row]) => <tr key={gate}><td>{gate}</td><td>{number(row.full.actual_slots)}</td>
+          <td>{number(row.full.predicted_slots)}</td><td>{row.full.precision ?? '—'}</td><td>{row.full.recall ?? '—'}</td><td>{(row.full.accuracy * 100).toFixed(1)}%</td></tr>)}</tbody></table></div>
+    </Card>
     <Backtest dates={scores.days} status={status} />
   </>
 }
@@ -502,21 +547,14 @@ function Backtest({ dates, status }) {
 }
 
 // ----- 운영 의사결정 -----
-function laneDefaults(status, gate) {
-  const lanes = (status.lanes?.exit?.[gate] || []).filter(lane => !lane.lane.startsWith('정산'))
-  const entries = (status.lanes?.entry?.[gate] || []).filter(lane => !lane.lane.startsWith('정산'))
-  return { exit_lanes: lanes.length || 2, lane_throughput: lanes.length ? Math.round(lanes.reduce((sum, lane) => sum + lane.peak, 0) / lanes.length) : null,
-    entry_capacity: entries.length ? entries.reduce((sum, lane) => sum + lane.peak, 0) : null }
-}
-
 function Operations({ status, day }) {
   const names = status.main_gates
   const [slot, setSlot] = useState(64)
   const [length, setLength] = useState(24)
   const [gatePlans, setGatePlans] = useState(() => names.map(name => ({
-    name, capacity: status.capacity[name], minimum_staff: 1, closed_spaces: 0, extra_exit_lanes: 0, starting_vehicles: null, ...laneDefaults(status, name),
+    name, capacity: status.capacity[name], minimum_staff: 1, closed_spaces: 0, extra_exit_lanes: 0, starting_vehicles: null, ...status.operations_defaults[name],
   })))
-  const [form, setForm] = useState({ staff: 12, target_percent: 85, reroute: true, method: 'optimized', divert_share: 40, shift_hours: 4, vehicles_per_staff: 40, exit_limit_per_staff: '', surge_out: 0, surge_gate: names[0] })
+  const [form, setForm] = useState({ staff: 12, target_percent: 85, reroute: true, method: 'optimized', divert_share: 40, shift_hours: 4, vehicles_per_staff: 40, exit_limit_per_staff: '', surge_out: 0, surge_gate: names[0], venue_gate: '' })
   const [chartGate, setChartGate] = useState(names[0])
   const [run, setRun] = useState({})
   const [paused, setPaused] = useState(false)
@@ -527,14 +565,14 @@ function Operations({ status, day }) {
     setPaused(true)
     try {
       const data = await request('/api/simulate?' + params({ day, slot, slots: length }), undefined, {
-        ...form, gates: gatePlans, exit_limit_per_staff: form.exit_limit_per_staff === '' ? null : Number(form.exit_limit_per_staff),
+        ...form, gates: gatePlans, venue_gate: form.venue_gate || null, exit_limit_per_staff: form.exit_limit_per_staff === '' ? null : Number(form.exit_limit_per_staff),
       })
       setRun({ data })
     } catch (error) { setRun({ error: error.message }) } finally { setPaused(false) }
   }
   useEffect(() => { if (names.length) runScenario() }, [])
   return <>
-    <Notice>수요는 AI 예측값이고 수용 대수·인당 처리 대수·운전자 유도 응답률은 운영 가정입니다. 차로 처리량 기본값은 2025년 차로별 15분 입·출차 상위 10개 구간 평균이며, 분산으로 늘어나는 입차는 입구 처리 능력을 넘지 않게 합니다.</Notice>
+    <Notice>수요는 AI 예측값이고, 인력 배치와 미처리 차량은 시뮬레이션 결과입니다. 처리량 기본값은 2025년 15분 관측 상위 10개 구간 평균입니다. 차로 수와 차로당 처리량을 입력하면 차로 추가 시나리오를 비교할 수 있습니다.</Notice>
     {names.length ? <Card title="운영 조건" detail={`${day} · 15분 단위로 조치 없음, 규칙 기반, 최적화 운영안을 같은 수요에서 비교합니다.`}>
       <form className="scenario-form" onSubmit={runScenario}>
         <div className="form-grid">
@@ -556,12 +594,16 @@ function Operations({ status, day }) {
             <Input key={key} label={label}><input type="number" min="0" max={max} value={gate[key]} onChange={e => change(index, key, Number(e.target.value))} required /></Input>)}
           <Input label="출구 차로당 15분 처리량"><input type="number" min="1" max="1000" value={gate.lane_throughput ?? ''} placeholder="제한 없음"
             onChange={e => change(index, 'lane_throughput', e.target.value === '' ? null : Number(e.target.value))} /></Input>
+          <Input label="출입구 전체 15분 출차 처리량"><input type="number" min="1" max="5000" value={gate.gate_exit_capacity ?? ''}
+            placeholder="차로별 입력 우선" onChange={e => change(index, 'gate_exit_capacity', e.target.value === '' ? null : Number(e.target.value))} /></Input>
           <Input label="입구 15분 처리 능력"><input type="number" min="1" max="5000" value={gate.entry_capacity ?? ''} placeholder="제한 없음"
             onChange={e => change(index, 'entry_capacity', e.target.value === '' ? null : Number(e.target.value))} /></Input>
           <Input label="시작 시점 주차 차량"><input type="number" min="0" max="10000" value={gate.starting_vehicles ?? ''} placeholder="예측값 사용"
             onChange={e => change(index, 'starting_vehicles', e.target.value === '' ? null : Number(e.target.value))} /></Input>
         </fieldset>)}</div>
         <div className="form-grid">
+          <Input label="공연장 인접 출입구"><select value={form.venue_gate} onChange={e => set('venue_gate', e.target.value)}>
+            <option value="">공식 일정으로 선택</option>{names.map(name => <option key={name} value={name}>{name}</option>)}</select></Input>
           <Input label="동시 종료 추가 출차 수요 (첫 구간)"><input type="number" min="0" max="3000" value={form.surge_out} onChange={e => set('surge_out', Number(e.target.value))} /></Input>
           <Input label="추가 수요 적용 게이트"><GateSelect gates={names} value={form.surge_gate} set={value => set('surge_gate', value)} all={false} /></Input>
           <Input label="인당 15분 출차 처리 (선택)"><input type="number" min="1" max="1000" value={form.exit_limit_per_staff} placeholder="제한 없음" onChange={e => set('exit_limit_per_staff', e.target.value)} /></Input>
@@ -626,12 +668,42 @@ function Departure({ status, day }) {
         <tbody>{data.rows.filter((_, index) => index % 1 === 0).slice(0, 12).map(row => <tr key={row.time}><td>{time(row.time)}</td><td>{number(row.remaining)}대</td>
           <td>{number(row.exits)}</td><td>{number(row.entries)}</td></tr>)}</tbody></table>
         <div className="card-footnote">시작 {time(data.start)} {number(data.initial)}대 → 10% 이하 {data.below_ten_percent_at ? `${time(data.below_ten_percent_at)} (약 ${data.clear_minutes}분 소요)` : '조회 범위에서 미도달'}
-          {data.exit_capacity ? ` · 관측 출구 처리량 15분 ${number(data.exit_capacity)}대` : ''}</div></div>
+          {data.exit_capacity ? ` · 관측 기반 출차 처리 기준 15분 ${number(data.exit_capacity)}대` : ''}</div></div>
     </div>}
   </Card>
 }
 
 // ----- 보고서 -----
+function ParkingBenchmark() {
+  const { data, error } = useRequest('/api/parking-benchmark')
+  const vehicles = value => value == null ? '—' : number(value) + '대'
+  const offline = data?.offline_evaluation
+  return <Card title="공식 사이트 동시 예측 비교" detail="같은 대상 시각의 예측을 미리 저장하고, 대상 시각 전후 2분의 공식 실측과 비교합니다."
+    action={data && <a className="text-button" href={data.source} target="_blank" rel="noreferrer">공식 사이트 <ChevronRight size={15} /></a>}>
+    {error && <Notice danger>{error}</Notice>}
+    {data && <>
+      {data.collecting
+        ? <div className="card-footnote">최근 {data.lookback_days}일 동시 예측 {number(data.captured_targets)}개 시각 · 실측 확보 {number(data.observed_targets)}개 시각</div>
+        : <Notice>비교를 저장하려면 단기 예측 모델과 PostgreSQL이 필요합니다.</Notice>}
+      <div className="table-scroll"><table><thead><tr><th>예측 앞 시간</th><th>비교 표본</th><th>우리 MAE</th><th>공식 MAE</th><th>직전 실측 유지 MAE</th></tr></thead>
+        <tbody>{data.scores.map(row => <tr key={row.horizon_minutes}><td>{row.horizon_minutes}분 (±8분)</td><td>{number(row.samples)}건</td>
+          <td>{vehicles(row.our_total)}</td><td>{vehicles(row.official_total)}</td><td>{vehicles(row.persistence)}</td></tr>)}</tbody></table></div>
+      {data.rows.length > 0 && <div className="table-scroll"><table><thead><tr><th>대상 시각</th><th>수집 시각</th><th>우리 예측</th><th>공식 예측</th><th>공식 실측</th></tr></thead>
+        <tbody>{data.rows.map(row => <tr key={row.target_at}><td>{dateAndTime(row.target_at)}</td><td>{dateAndTime(row.captured_at)}</td>
+          <td>{vehicles(row.our_total)}</td><td>{number(row.official_percent)}% (약 {vehicles(row.official_total)})</td>
+          <td>{row.observed == null ? '미확인' : vehicles(row.observed)}</td></tr>)}</tbody></table></div>}
+      <div className="card-footnote">공식 예상 대수는 사이트가 표시한 점유율을 기준 주차대수로 환산합니다. 대상 시각마다 각 예측 구간에 가장 가까운 수집 건을 비교합니다.</div>
+      {offline && <details className="card-footnote">
+        <summary>공개 실측 로그의 별도 테스트 점수</summary>
+        <p>관측 {number(offline.raw_observations)}건 · 학습 {offline.partition.train.count}일 · 검증 {offline.partition.validation.count}일 · 테스트 {offline.partition.test.count}일 ({offline.partition.test.start}~{offline.partition.test.end})</p>
+        <div className="table-scroll"><table><thead><tr><th>예측 앞 시간</th><th>테스트 표본</th><th>우리 MAE</th><th>직전 실측 유지 MAE</th></tr></thead>
+          <tbody>{Object.entries(offline.horizons).map(([minutes, row]) => <tr key={minutes}><td>{minutes}분</td>
+            <td>{number(row.test[row.selected].samples)}건</td><td>{vehicles(row.test[row.selected].mae)}</td><td>{vehicles(row.test.persistence.mae)}</td></tr>)}</tbody></table></div>
+      </details>}
+    </>}
+  </Card>
+}
+
 function Reports({ status, day }) {
   const [mode, setMode] = useState(status.demo ? 'forecast' : 'actual')
   const [kind, setKind] = useState('weekly')
@@ -642,8 +714,10 @@ function Reports({ status, day }) {
   const state = useRequest(query)
   const factors = useRequest(status.demo ? null : '/api/factors')
   const outlook = useRequest('/api/outlook?' + params({ start: status.today, days: 14 }))
+  const operation = useRequest('/api/recommendation?' + params({ day }))
   const data = state.data
   return <>
+    <ParkingBenchmark />
     <div className="filters">
       <Input label="유형"><select value={mode} onChange={e => { setMode(e.target.value); setStart(e.target.value === 'forecast' ? day : status.final_training_start || day) }}>
         <option value="actual" disabled={status.demo}>관측 보고서</option><option value="forecast">예측 보고서</option></select></Input>
@@ -674,11 +748,14 @@ function Reports({ status, day }) {
         </span></div>)}{!outlook.data.days.some(row => row.level !== '보통') && <div><Sparkles size={16} /><span><strong>혼잡 기준을 넘는 날이 예상되지 않습니다.</strong></span></div>}</div>}
       </Card>
       <Card title="주요 혼잡 발생일 (2025)" detail="출입구 최대 점유율 상위 10일">
-        {factors.data && <div className="table-scroll"><table><thead><tr><th>날짜</th><th>최대 점유율</th><th>입차</th><th>공연 관람객</th><th>동시 공연</th></tr></thead>
-          <tbody>{factors.data.top_days.map(row => <tr key={row.date}><td>{row.date} ({weekdayName(row.date)})</td><td><Chip percent={row.peak_percent} thresholds={status.thresholds} /></td>
-            <td>{number(row.entries)}대</td><td>{number(row.audience)}명</td><td>{row.shows}개</td></tr>)}</tbody></table></div>}
+        {factors.data && <div className="table-scroll"><table><thead><tr><th>날짜</th><th>출입구</th><th>최대 점유율</th><th>입차</th><th>공연 관람객</th><th>동시 공연</th></tr></thead>
+          <tbody>{factors.data.top_days.map(row => <tr key={row.date}><td>{row.date} ({weekdayName(row.date)})</td><td>{row.gate || '—'}</td><td><Chip percent={row.peak_percent} thresholds={status.thresholds} /></td>
+            <td>{number(row.entries)}대</td><td>{row.audience == null ? '자료 없음' : `${number(row.audience)}명`}</td><td>{row.shows}개</td></tr>)}</tbody></table></div>}
       </Card>
     </div>
+    {operation.data && <Card title="행사 대비 운영안 비교" detail={`${day} ${time(operation.data.start)}~${time(operation.data.end)} · 예측된 수요로 시뮬레이션`}>
+      <Comparison rows={operation.data.comparison} />
+    </Card>}
     <PublicEvidence />
   </>
 }
@@ -715,6 +792,19 @@ function PublicEvidence() {
       <div className="table-scroll"><table><thead><tr><th>주차장</th><th>원활</th><th>혼잡</th><th>만차</th></tr></thead>
         <tbody>{[...data.congestion_zones].sort((a, b) => b.full - a.full).map(row => <tr key={row.zone}><td>{row.zone}</td><td>{row.clear}건</td><td>{row.busy}건</td><td>{row.full}건</td></tr>)}</tbody></table></div>
     </Card>}
+    {data.facilities.length > 0 && <Card title="공식 주차구역과 주차 가능 대수"
+      detail="올림픽공원 주차 안내 기준입니다. 여러 출입구에서 같은 주차구역을 이용할 수 있습니다."
+      action={<a className="text-button" href={data.facility_source} target="_blank" rel="noreferrer">출처 <ChevronRight size={15} /></a>}>
+      <div className="table-scroll"><table><thead><tr><th>주차구역</th><th>인근 시설</th><th>안내 대수</th><th>대표 출입구</th></tr></thead>
+        <tbody>{data.facilities.map(row => <tr key={row.zone}><td>{row.zone}</td><td>{row.venue}</td>
+          <td>{number(row.capacity)}대</td><td>{row.gate}</td></tr>)}</tbody></table></div>
+    </Card>}
+    {data.rental.length > 0 && <Card title="2025년 공연장별 대관 인원" detail="대관 CSV의 신청·정산 인원 중앙값입니다. 집계에는 값이 있는 기록만 들어갑니다.">
+      <div className="table-scroll"><table><thead><tr><th>시설</th><th>대관 기록</th><th>신청 인원</th><th>정산 인원</th></tr></thead>
+        <tbody>{data.rental.map(row => <tr key={row.venue}><td>{row.venue}</td><td>{number(row.records)}건</td>
+          <td>{row.requested == null ? '—' : `${number(row.requested)}명 (${number(row.requested_count)}건)`}</td>
+          <td>{row.settled == null ? '—' : `${number(row.settled)}명 (${number(row.settled_count)}건)`}</td></tr>)}</tbody></table></div>
+    </Card>}
   </>
 }
 
@@ -722,29 +812,34 @@ function PublicEvidence() {
 function DataStatus({ status }) {
   const history = status.history
   const events = status.events
+  const market = status.quality?.source === 'market'
+  const qualityBasis = market ? `월별 CSV ${status.quality.market_days}일 · 일괄 표본 ${status.quality.sample_days.length}일 보완` :
+    status.quality ? `API 보고 ${number(status.quality.reported_total)}건` : ''
   const sources = [
-    ['올림픽공원 2025 입출차정보 (15159093)', status.demo ? '원본 대기' : `${number(history.year_rows ?? history.raw_rows)}행 · ${history.start} ~ ${history.end}`, '입차·출차 시각, 입출구와 차로 → 15분 게이트별 입차·출차·잔류 차량, 차로별 처리량'],
-    ['차량입출차·공연·날씨 연계 데이터 (15164822)', `${number(events.linked_hours)}시간 · 공연일 ${events.linked_event_days}일`, '시간별 공연명·관람객 수 → 공연 규모·동시 개최 수·시작/종료 변수 (기상 항목은 API에 없고 일괄 CSV에 11~12월 476시간만 있어 미사용)'],
+    [market ? '올림픽공원 차량 이용현황 월별 CSV' : '올림픽공원 2025 입출차정보 (15159093)', status.demo ? '원본 대기' : `${number(history.year_rows ?? history.raw_rows)}행 · ${history.start} ~ ${history.end}`, '출입구별 15분 입차·출차·잔류 차량과 관측 처리량'],
+    ['차량입출차·공연·날씨 연계 데이터 (15164822)', `${number(events.linked_hours)}시간 · 공연일 ${events.linked_event_days}일`, '시간별 공연명·관람객 수 → 이전 관측에 기반한 시설 및 공연별 규모 추정'],
+    ['서울 관측 및 올림픽공원 기상 예보', `관측 ${number(status.weather?.observations)}시간 · 과거 예보 ${number(status.weather?.historical_forecasts)}행`, '기온·강수량·습도·풍속. 예측에는 발행 시점에 사용 가능한 예보만 반영'],
     ['공식 공연 캘린더 (올림픽공원 누리집)', `${number(events.calendar_events)}건 · 연계 공연 ${events.matched_shows}개 대조`, '공연장·회차 시각 → 예측 기간 공연 변수, 공연장별 관람객 추정'],
     ['주차장 혼잡도 정보 (15164156)', status.congestion ? `${number(status.congestion.records)}행` : '원본 대기', 'P구역별 원활·혼잡·만차 등록 기록 (보고서 참고)'],
     ['월별 주차현황 (15131671)', '보고서 참고', '공식 월별 주차대수 비교'],
-    ['실시간 주차현황 (15168686)', '1분 갱신', '동2·남2·북2 합계 (메인 화면 표시)'],
+    ['실시간 주차현황 (15168686)', '1분 갱신', '동2·남2·북2 관측 합계. 출입구별 15분 재차량은 입차 게이트 기준 추정'],
     ['공휴일', `${status.holidays}일`, '관공서 공휴일 규정에 따른 달력 (외부 API 미사용)'],
   ]
   const lanes = status.lanes?.exit || {}
+  const throughput = status.gate_throughput?.exit || {}
   return <>
     <div className="stats">
-      <Stat icon={Database} label="입출차 기록 (수신)" value={history.year_rows ?? history.raw_rows} unit="행" detail={status.quality ? `API 보고 ${number(status.quality.reported_total)}건 · ${history.start} ~ ${history.end}` : history.start ? `${history.start} ~ ${history.end}` : '시연 프로필'} />
-      <Stat icon={CalendarDays} label="학습 날짜" value={status.final_training_days} unit="일" tone="green" detail={history.full_year ? `${history.year}년 전체` : `${history.calendar_days}일 중 완전성 확인된 날`} />
+      <Stat icon={Database} label="입출차 기록 (수신)" value={history.year_rows ?? history.raw_rows} unit="행" detail={qualityBasis || (history.start ? `${history.start} ~ ${history.end}` : '시연 프로필')} />
+      <Stat icon={CalendarDays} label="학습 날짜" value={status.final_training_days} unit="일" tone="green" detail={history.full_year ? `${history.year}년 전체` : `연간 ${history.calendar_days}일 중 사용한 관측일`} />
       <Stat icon={GitFork} label="입출구 상이 차량" value={history.different_gates} unit="건" tone="violet" detail="입구와 출구가 다른 기록" />
       <Stat icon={Users} label="평가 기간" value={status.validation_dates.length} unit="일" tone="amber" detail={`${status.validation_dates[0]} ~ ${status.validation_dates.at(-1)}`} />
     </div>
-    <Card title="사용한 공개데이터" detail="대회 규정에 따라 한국체육산업개발이 공개한 자료만 사용합니다.">
+    <Card title="사용한 공개데이터" detail={`공개자료와 현재 불러온 범위 · 저장소 ${status.database ?? '파일'}`}>
       <div className="table-scroll"><table><thead><tr><th>데이터</th><th>현재 상태</th><th>활용</th></tr></thead>
         <tbody>{sources.map(row => <tr key={row[0]}>{row.map(value => <td key={value} className="wrap">{value}</td>)}</tr>)}</tbody></table></div>
     </Card>
     <div className="split even">
-      {!status.demo && <Card title={`${history.year}년 학습 범위`} detail={status.quality
+      {!status.demo && <Card title={`${history.year}년 학습 범위`} detail={market ? qualityBasis : status.quality
         ? `API 보고 ${number(status.quality.reported_total)}건 중 ${number(status.quality.records)}건 수신 · 기록 ID로 완전성을 확인한 ${status.quality.complete_days}일만 학습`
         : history.full_year ? `달력 전체 ${history.calendar_days}일` : `${history.missing_days.length}일 미확인`}>
         <div className="table-scroll"><table><thead><tr><th>월</th><th>수신 기록</th><th>관측일</th><th>학습일</th><th>판정</th></tr></thead>
@@ -754,16 +849,20 @@ function DataStatus({ status }) {
             return <tr key={month}><td>{month}</td><td>{row ? number(row.records) : '—'}</td><td>{row ? `${row.observed_days}일` : '—'}</td>
               <td>{history.monthly_days[month] || 0}일</td><td className="wrap">{row?.reason || '—'}</td></tr>
           })}</tbody></table></div>
-        <div className="card-footnote">기록 ID(LOCAL_ID)는 월별로 연속 부여됩니다. 빠진 ID가 없고 앞뒤 달과 이어지는 달만 완전한 것으로 보고, 시각 순으로 정렬된 달은 빠진 구간의 날짜만 제외합니다. 각 달 말일은 제공 원본에 없습니다.
+        <div className="card-footnote">{market ? '파일명과 실제 입차일을 대조하고 중복 날짜를 제거했습니다. 월별 파일에 없는 12월 일부는 일괄 표본으로 보완했습니다.' : status.quality
+          ? '기록 ID가 앞뒤 달과 이어지는지 확인하고, 시각 순으로 정렬된 달은 빠진 구간의 날짜를 제외합니다.'
+          : '연간 품질 보고서가 없습니다. 위 표의 학습일은 현재 파일에서 확인한 범위입니다.'}
           {' '}출차 시각 누락·역전 {number(history.missing_or_invalid_exit)}건 · 주차 시간 중앙값 {history.stay_minutes?.median}분 (90% {history.stay_minutes?.p90}분)</div>
       </Card>}
-      <Card title="출구 차로별 15분 처리량" detail="2025년 관측 · 상위 10개 구간 평균을 처리 능력 기본값으로 사용">
-        <div className="table-scroll"><table><thead><tr><th>출입구</th><th>차로</th><th>95%</th><th>99%</th><th>최대권 평균</th></tr></thead>
-          <tbody>{status.main_gates.flatMap(gate => (lanes[gate] || []).map(lane => <tr key={gate + lane.lane}><td>{gate}</td><td>{lane.lane}</td>
+      <Card title={market ? '출입구별 15분 출차량' : '출구 차로별 15분 처리량'} detail="2025년 관측 · 상위 10개 구간 평균을 시뮬레이션 처리량 기본값으로 사용">
+        <div className="table-scroll"><table><thead><tr><th>출입구</th>{!market && <th>차로</th>}<th>95%</th><th>99%</th><th>상위 10개 평균</th></tr></thead>
+          <tbody>{status.main_gates.flatMap(gate => (market ? [throughput[gate]].filter(Boolean) : lanes[gate] || []).map(lane => <tr key={gate + (lane.lane || '')}><td>{gate}</td>{!market && <td>{lane.lane}</td>}
             <td>{lane.p95}대</td><td>{lane.p99}대</td><td>{lane.peak}대</td></tr>))}</tbody></table></div>
       </Card>
     </div>
-    <Card title="공연 변수 구성" detail={`연계 데이터 공연 표시는 회차 시작 ${-events.calibration.offset_hours}시간 전부터 ${events.calibration.block_hours}시간 (캘린더 ${events.calibration.matched_show_days}개 회차로 확인)`}>
+    <Card title="공연 변수 구성" detail={events.calibration.matched_show_days
+      ? `연계 데이터 공연 표시는 회차 시작 ${-events.calibration.offset_hours}시간 전부터 ${events.calibration.block_hours}시간 (캘린더 ${events.calibration.matched_show_days}개 회차로 확인)`
+      : '공식 공연 일정에서 회차 시각을 사용합니다. 관람객 추정에는 공연 연계 파일이 필요합니다.'}>
       <div className="table-scroll"><table><thead><tr><th>공연장</th><th>인근 출입구</th><th>2025 공연당 관람객 중앙값</th></tr></thead>
         <tbody>{Object.entries(events.venue_audience).map(([venue, value]) => <tr key={venue}><td>{venue}</td>
           <td>{({ 'KSPO DOME': '북2문', '티켓링크 라이브 아레나': '동2문', '올림픽홀': '동2문', '우리금융아트홀': '남2문', '88잔디마당': '남2문' })[venue] || '—'}</td><td>{number(value)}명</td></tr>)}</tbody></table></div>

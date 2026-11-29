@@ -1,0 +1,365 @@
+"""공연 변수.
+
+* 학습 기간(2025): 한국체육산업개발 연계 데이터(API_CPM_009)의 시간별 공연명·관람객 수.
+* 예측 기간: 한국체육산업개발 공식 공연 캘린더의 공연장·회차 시각. 관람객 수는 같은 공연 또는
+  같은 공연장의 2025년 연계 데이터 실적으로 추정한다.
+
+연계 데이터는 공연 시작 1시간 전부터 약 5시간을 공연 시간대로 표시한다. 캘린더 회차도 같은
+규칙으로 시간대를 만들고, 오프셋과 길이는 두 자료를 맞춰 본 결과로 다시 추정한다.
+"""
+import re
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
+
+import numpy as np
+import pandas as pd
+
+from .data import KST, RAW, encoding
+
+WEEKDAYS = "월화수목금토일"
+# 공식 주차 안내의 '가장 가까운 입구' 첫 번째 항목
+VENUE_GATE = {
+    "KSPO DOME": "북2문", "티켓링크 라이브 아레나": "동2문", "올림픽홀": "동2문",
+    "우리금융아트홀": "남2문", "K-아트홀": "남2문", "88잔디마당": "남2문", "뮤즈라이브": "동2문",
+    "88호수수변무대": "남2문", "공원 일대": None,
+}
+VENUE_KEYS = (
+    ("KSPO DOME", ("DOME", "체조")), ("티켓링크 라이브 아레나", ("핸드볼", "티켓링크")),
+    ("올림픽홀", ("올림픽홀",)), ("우리금융아트홀", ("우리금융",)), ("K-아트홀", ("K-아트홀", "태권도")),
+    ("88잔디마당", ("잔디",)), ("뮤즈라이브", ("뮤즈라이브",)), ("88호수수변무대", ("수변",)),
+)
+TOKEN = re.compile(
+    r"(?P<date>(?:(?P<year>\d{4})\s*년\s*)?(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일(?:\s*\(\s*[월화수목금토일]\s*\))?)"
+    r"|(?P<tail>[~/]\s*(?P<tailday>\d{1,2})\s*일(?:\s*\(\s*[월화수목금토일]\s*\))?)"
+    r"|(?P<time>(?P<h1>\d{1,2})\s*:\s*(?P<m1>\d{2})\s*(?P<ap1>AM|PM|am|pm)?"
+    r"|(?P<h2>\d{1,2})\s*(?P<ap2>AM|PM|am|pm)"
+    r"|(?P<h3>\d{1,2})\s*시(?:\s*(?P<m3>\d{1,2})\s*분|\s*(?P<half>반))?)"
+    r"|(?P<meridiem>오전|오후|낮|저녁|밤)"
+    r"|(?P<weekday>(?<![가-힣\d])(?:평일|주말|[월화수목금토일](?:요일)?(?:\s*[,·~\-]\s*[월화수목금토일](?:요일)?)*)(?![가-힣]))"
+)
+LINKED_OFFSET_HOURS = -1
+LINKED_BLOCK_HOURS = 5
+FALLBACK_START = {False: (19, 30), True: (17, 0)}
+
+
+def venue_name(text):
+    text = str(text or "")
+    found = [name for name, keys in VENUE_KEYS if any(key in text for key in keys)]
+    if len(found) > 1:
+        return "공원 일대"
+    return found[0] if found else ("공원 일대" if "올림픽공원" in text else text.strip())
+
+
+def norm(text):
+    return re.sub(r"[\s\W_]+", "", str(text or "")).lower()
+
+
+def weekday_set(token):
+    if token == "평일":
+        return set(range(5))
+    if token == "주말":
+        return {5, 6}
+    chars = [WEEKDAYS.index(char) for char in re.sub("요일", "", token) if char in WEEKDAYS]
+    if "~" in token or "-" in token:
+        if len(chars) == 2:
+            start, end = chars
+            return {i % 7 for i in range(start, start + (end - start) % 7 + 1)}
+    return set(chars)
+
+
+def to_clock(match, meridiem):
+    if match["h1"] is not None:
+        hour, minute, ampm = int(match["h1"]), int(match["m1"]), match["ap1"]
+    elif match["h2"] is not None:
+        hour, minute, ampm = int(match["h2"]), 0, match["ap2"]
+    else:
+        hour = int(match["h3"])
+        minute = 30 if match["half"] else int(match["m3"] or 0)
+        ampm = None
+    if ampm:
+        ampm = ampm.upper()
+        if ampm == "PM" and hour < 12:
+            hour += 12
+        if ampm == "AM" and hour == 12:
+            hour = 0
+    elif meridiem in ("오후", "저녁", "밤") and hour < 12:
+        hour += 12
+    elif meridiem is None and 1 <= hour <= 9:
+        hour += 12   # 공연이 오전 1~9시에 시작하는 경우는 드물다.
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour, minute
+
+
+def sessions(text, first_day, last_day):
+    """캘린더 시간 문구를 날짜별 시작 시각으로 바꾼다. 해석하지 못하면 빈 dict."""
+    text = str(text or "").replace("：", ":").replace("∼", "~").replace("～", "~")
+    explicit, weekly, general = defaultdict(list), defaultdict(list), []
+    context, meridiem, last_date = None, None, None
+    for match in TOKEN.finditer(text):
+        if match["date"]:
+            year = int(match["year"]) if match["year"] else first_day.year
+            try:
+                day = date(year, int(match["month"]), int(match["day"]))
+            except ValueError:
+                continue
+            if not match["year"] and day < first_day - timedelta(days=60):
+                day = day.replace(year=year + 1)
+            context, meridiem, last_date = ("date", day), None, day
+        elif match["tail"]:
+            if last_date:
+                try:
+                    context, meridiem = ("date", last_date.replace(day=int(match["tailday"]))), None
+                except ValueError:
+                    pass
+        elif match["weekday"]:
+            context, meridiem = ("weekday", frozenset(weekday_set(match["weekday"]))), None
+        elif match["meridiem"]:
+            meridiem = match["meridiem"]
+        elif match["time"]:
+            clock = to_clock(match, meridiem)
+            if clock is None:
+                continue
+            if context and context[0] == "date":
+                explicit[context[1]].append(clock)
+            elif context and context[0] == "weekday":
+                for weekday in context[1]:
+                    weekly[weekday].append(clock)
+            else:
+                general.append(clock)
+    result = {}
+    day = first_day
+    while day <= last_day:
+        clocks = explicit.get(day) or weekly.get(day.weekday())
+        if not clocks and not weekly and not explicit:
+            clocks = general
+        if clocks:
+            result[day] = sorted(set(clocks))
+        day += timedelta(days=1)
+    return result
+
+
+def blocks(hours):
+    """시간별 공연 표시(True)의 연속 구간을 (시작, 종료) 목록으로 돌려준다."""
+    spans, start, previous = [], None, None
+    for stamp in hours:
+        if start is None:
+            start = stamp
+        elif stamp - previous != pd.Timedelta(hours=1):
+            spans.append((start, previous + pd.Timedelta(hours=1)))
+            start = stamp
+        previous = stamp
+    if start is not None:
+        spans.append((start, previous + pd.Timedelta(hours=1)))
+    return spans
+
+
+class EventBook:
+    def __init__(self, root=RAW, holidays=None):
+        self.holidays = holidays or {}
+        self.calendar = self._calendar(root)
+        self.linked = self._linked(root)
+        self.linked_hours = set(self.linked.index)
+        self.linked_end = self.linked.index.max() if not self.linked.empty else None
+        self._match_shows()
+        self.hourly = self._hourly()
+
+    # ----- 원천 자료 -----
+    @staticmethod
+    def _calendar(root):
+        path = root / "events_public.csv"
+        if not path.exists():
+            return pd.DataFrame(columns=["event_id", "name", "venue", "raw_venue", "first_day", "last_day", "time_text", "url"])
+        frame = pd.read_csv(path, encoding=encoding(path), dtype=str).fillna("")
+        frame["raw_venue"] = frame["venue"]
+        frame["venue"] = frame["venue"].map(venue_name)
+        frame["first_day"] = pd.to_datetime(frame["first_day"]).dt.date
+        frame["last_day"] = pd.to_datetime(frame["last_day"]).dt.date
+        return frame
+
+    @staticmethod
+    def _linked(root):
+        path = root / "linked_2025.csv"
+        if not path.exists():
+            return pd.DataFrame(columns=["performances", "performance_count", "audience"])
+        frame = pd.read_csv(path, encoding=encoding(path), dtype={"performances": str}).fillna({"performances": ""})
+        frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("timestamp"))).tz_localize(KST)
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        frame["names"] = [[name for name in value.split(" | ") if name] for value in frame["performances"]]
+        return frame
+
+    # ----- 연계 데이터 공연명 ↔ 캘린더 공연장 -----
+    def _match_shows(self):
+        self.show_venue, self.show_event, audience = {}, {}, defaultdict(list)
+        calendar = self.calendar
+        for stamp, row in self.linked[self.linked["performance_count"] > 0].iterrows():
+            day = stamp.date()
+            active = calendar[(calendar["first_day"] <= day) & (calendar["last_day"] >= day)]
+            for name in row["names"]:
+                key = norm(name)
+                if row["performance_count"] == 1:
+                    audience[key].append(int(row["audience"]))
+                if key in self.show_venue or active.empty:
+                    continue
+                scores = [(SequenceMatcher(None, key, norm(other)).ratio(), index)
+                          for index, other in zip(active.index, active["name"])]
+                score, index = max(scores)
+                if score >= 0.45 or norm(active.at[index, "name"]).startswith(key[:8]):
+                    self.show_venue[key] = active.at[index, "venue"]
+                    self.show_event[key] = active.at[index, "event_id"]
+        self.show_audience = {key: float(np.median(values)) for key, values in audience.items()}
+        for key in {norm(name) for names in self.linked["names"] for name in names} - set(self.show_audience):
+            rows = self.linked[[key in map(norm, names) for names in self.linked["names"]]]
+            if not rows.empty:
+                self.show_audience[key] = float((rows["audience"] / rows["performance_count"]).median())
+        by_venue = defaultdict(list)
+        for key, venue in self.show_venue.items():
+            if key in self.show_audience:
+                by_venue[venue].append(self.show_audience[key])
+        self.venue_audience = {venue: float(np.median(values)) for venue, values in by_venue.items()}
+        self.default_audience = float(np.median(list(self.show_audience.values()))) if self.show_audience else 0.0
+        # 연계 데이터에 등장한 공연장만 예측 기간에도 같은 범위로 반영한다.
+        self.venues_in_scope = set(self.venue_audience)
+        self._calibrate()
+
+    def _calibrate(self):
+        offsets, lengths = Counter(), Counter()
+        for key, event_id in self.show_event.items():
+            row = self.calendar[self.calendar["event_id"] == event_id].iloc[0]
+            plan = sessions(row["time_text"], row["first_day"], row["last_day"])
+            for day, clocks in plan.items():
+                hours = [stamp for stamp in self.linked.index[self.linked.index.date == day]
+                         if key in map(norm, self.linked.at[stamp, "names"])]
+                if hours and len(clocks) == 1:
+                    first = hours[0].hour - clocks[0][0]
+                    offsets[first] += 1
+                    lengths[len(hours)] += 1
+        self.offset_hours = offsets.most_common(1)[0][0] if offsets else LINKED_OFFSET_HOURS
+        self.block_hours = lengths.most_common(1)[0][0] if lengths else LINKED_BLOCK_HOURS
+        self.calibration = {"matched_show_days": int(sum(offsets.values())), "offset_hours": int(self.offset_hours),
+                            "block_hours": int(self.block_hours)}
+
+    # ----- 캘린더 회차 -----
+    def calendar_sessions(self, first_day, last_day):
+        rows = []
+        calendar = self.calendar[(self.calendar["first_day"] <= last_day) & (self.calendar["last_day"] >= first_day)]
+        for event in calendar.itertuples(index=False):
+            if self.venues_in_scope and event.venue not in self.venues_in_scope:
+                continue
+            plan = sessions(event.time_text, event.first_day, event.last_day)
+            parsed = bool(plan)
+            if not plan and (event.last_day - event.first_day).days <= 7:
+                plan = {}
+                day = event.first_day
+                while day <= event.last_day:
+                    plan[day] = [FALLBACK_START[day.weekday() >= 5 or day.isoformat() in self.holidays]]
+                    day += timedelta(days=1)
+            key = norm(event.name)
+            audience = self.show_audience.get(key) or self.venue_audience.get(event.venue) or self.default_audience
+            for day, clocks in plan.items():
+                if not (first_day <= day <= last_day):
+                    continue
+                for hour, minute in clocks:
+                    start = pd.Timestamp(datetime(day.year, day.month, day.day, hour, minute)).tz_localize(KST)
+                    rows.append({"event_id": event.event_id, "name": event.name, "venue": event.venue,
+                                 "gate": VENUE_GATE.get(event.venue), "start": start, "audience": round(audience),
+                                 "time_parsed": parsed, "url": event.url})
+        return pd.DataFrame(rows, columns=["event_id", "name", "venue", "gate", "start", "audience", "time_parsed", "url"])
+
+    # ----- 시간별 공연 표 -----
+    def _hourly(self):
+        records = {}
+        for stamp, row in self.linked.iterrows():
+            entry = {"count": int(row["performance_count"]), "audience": float(row["audience"]), "source": "linked",
+                     "names": list(row["names"]), "gates": defaultdict(float)}
+            for name in row["names"]:
+                gate = VENUE_GATE.get(self.show_venue.get(norm(name)))
+                if gate:
+                    share = self.show_audience.get(norm(name), row["audience"] / max(row["performance_count"], 1))
+                    entry["gates"][gate] += share
+            records[stamp] = entry
+        if not self.calendar.empty:
+            first = min(self.calendar["first_day"])
+            last = max(self.calendar["last_day"])
+            for item in self.calendar_sessions(first, last).itertuples(index=False):
+                for offset in range(self.block_hours):
+                    stamp = item.start.floor("h") + pd.Timedelta(hours=self.offset_hours + offset)
+                    if stamp in self.linked_hours:
+                        continue
+                    entry = records.setdefault(stamp, {"count": 0, "audience": 0.0, "source": "calendar",
+                                                       "names": [], "gates": defaultdict(float)})
+                    if entry["source"] != "calendar" or item.name in entry["names"]:
+                        continue
+                    entry["count"] += 1
+                    entry["audience"] += item.audience
+                    entry["names"].append(item.name)
+                    if item.gate:
+                        entry["gates"][item.gate] += item.audience
+        if not records:
+            return pd.DataFrame(columns=["count", "audience", "source", "names", "gates"])
+        frame = pd.DataFrame.from_dict(records, orient="index").sort_index()
+        frame.index = pd.DatetimeIndex(frame.index)
+        return frame
+
+    # ----- 모델 입력 -----
+    def features(self, index, gates):
+        hours = index.floor("h")
+        table = self.hourly.reindex(hours)
+        count = table["count"].fillna(0).to_numpy(dtype=float)
+        audience = table["audience"].fillna(0).to_numpy(dtype=float)
+        frame = pd.DataFrame({"event_count": count, "event_audience": audience}, index=index)
+        days = pd.Index(index.date)
+        frame["event_day_audience"] = pd.Series(audience, index=index).groupby(days).transform("max").to_numpy()
+        active = self.hourly.index[self.hourly["count"] > 0] if not self.hourly.empty else pd.DatetimeIndex([], tz=KST)
+        first, last = index.min().floor("D"), index.max().ceil("D") + pd.Timedelta(days=1)
+        spans = blocks(active[(active >= first - pd.Timedelta(hours=12)) & (active < last)])
+        times = index.as_unit("ns").asi8
+        until_next, since_last = np.full(len(index), 12.0), np.full(len(index), 12.0)
+        for start, end in spans:
+            until = (start.as_unit("ns").value - times) / 3.6e12
+            since = (times - end.as_unit("ns").value) / 3.6e12
+            take = (until >= 0) & (until < until_next)
+            until_next[take] = until[take]
+            take = (since >= 0) & (since < since_last)
+            since_last[take] = since[take]
+        frame["event_in_hours"] = until_next
+        frame["event_ended_hours"] = since_last
+        near = {}
+        gate_table = table["gates"]
+        for gate in gates:
+            near[gate] = np.array([value.get(gate, 0.0) if isinstance(value, dict) else 0.0 for value in gate_table])
+        return frame, near
+
+    def day_events(self, first_day, last_day):
+        """화면 표시용 공연 목록. 연계 데이터 기간은 실적, 이후는 캘린더 회차와 추정 관람객."""
+        shown = []
+        sessions_frame = self.calendar_sessions(first_day, last_day)
+        for item in sessions_frame.itertuples(index=False):
+            stamp = item.start.floor("h") + pd.Timedelta(hours=self.offset_hours)
+            observed = stamp in self.linked_hours
+            shown.append({"name": item.name, "venue": item.venue, "gate": item.gate, "start": item.start.isoformat(),
+                          "audience": int(item.audience), "audience_source": "2025 실적 기반 추정",
+                          "time_parsed": bool(item.time_parsed), "url": item.url, "observed_period": observed})
+        if not shown and not self.linked.empty:
+            day = first_day
+            while day <= last_day:
+                rows = self.linked[(self.linked.index.date == day) & (self.linked["performance_count"] > 0)]
+                for start, end in blocks(rows.index):
+                    names = sorted({name for names in rows.loc[start:end - pd.Timedelta(minutes=1), "names"] for name in names})
+                    shown.append({"name": ", ".join(names), "venue": "연계 데이터", "gate": None,
+                                  "start": (start - pd.Timedelta(hours=self.offset_hours)).isoformat(),
+                                  "audience": int(rows.loc[start:end - pd.Timedelta(minutes=1), "audience"].max()),
+                                  "audience_source": "연계 데이터 실적", "time_parsed": False, "url": None,
+                                  "observed_period": True})
+                day += timedelta(days=1)
+        return sorted(shown, key=lambda item: item["start"])
+
+    def summary(self):
+        linked = self.linked
+        return {"linked_hours": int(len(linked)),
+                "linked_days": int(len(set(linked.index.date))) if not linked.empty else 0,
+                "linked_event_days": int(len(set(linked.index[linked["performance_count"] > 0].date))) if not linked.empty else 0,
+                "calendar_events": int(len(self.calendar)), "matched_shows": len(self.show_venue),
+                "venue_audience": {venue: round(value) for venue, value in sorted(self.venue_audience.items())},
+                "calibration": self.calibration}

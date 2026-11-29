@@ -1,55 +1,76 @@
-from datetime import timedelta
-from functools import lru_cache
+"""게이트별 15분 입차·출차·잔류 차량 예측 엔진.
+
+* 평가: 학습 기간 뒤의 날짜를 따로 떼어 두고, 각 날짜를 하루 전(1일 전 발행)과 일주일 전(7일 전 발행)에
+  예측했을 때의 오차를 잰다. 예측 시점 이후의 실측은 입력에 들어가지 않는다.
+* 비교: 전일 기준, 전주 기준, XGBoost, LightGBM, SARIMAX(시간별 전체 합계).
+* 서비스: 평가 후 전체 날짜로 다시 학습한다. 데이터 이후 날짜는 1년 전 같은 요일 패턴을 기준 패턴으로 쓴다.
+"""
+import hashlib
+import pickle
 import warnings
+from datetime import timedelta
 
 import numpy as np
 import pandas as pd
 import xgboost as xgb
 from lightgbm import LGBMRegressor
 
-from .data import GATES, KST, RAW, TARGETS, kst, optional_csv
+from .calendar import holidays as load_holidays
+from .data import GATES, KST, PROCESSED, RAW, TARGETS, kst, optional_csv
+from .events import EventBook
 
-LABELS = {
-    "slot": "하루 중 시간", "dow": "요일", "weekend": "주말", "holiday": "공휴일",
-    "year_sin": "계절", "year_cos": "계절", "gate_id": "출입구",
-    "near_start": "시작 예정 공연", "ongoing": "진행 중인 공연", "near_end": "종료 직후 공연",
-    "temperature": "예보 기온", "rain_probability": "강수 확률", "humidity": "예보 습도", "wind": "예보 풍속",
-    **{f"prior_{target}": label for target, label in zip(TARGETS, ("교통 이력 · 입차", "교통 이력 · 출차", "교통 이력 · 재차"))},
-}
-WEATHER = ("temperature", "rain_probability", "humidity", "wind")
-OBSERVED_WEATHER = ("temperature", "humidity", "wind")
 MODEL_NAMES = {"xgb": "XGBoost", "lgb": "LightGBM", "previous_day": "전일 기준",
                "previous_week": "전주 기준", "sarimax": "SARIMAX"}
+TARGET_NAMES = {"entries": "입차", "exits": "출차", "remaining": "잔류 차량"}
+HORIZONS = (1, 7)
+GROUPS = {
+    "slot": "하루 중 시간", "dow": "요일", "weekend": "주말·공휴일", "holiday": "주말·공휴일", "day_off": "주말·공휴일",
+    "next_off": "다음 날 휴일", "year_sin": "계절", "year_cos": "계절", "gate_id": "출입구",
+    "event_audience": "공연 관람객 규모", "event_day_audience": "공연 관람객 규모",
+    "event_gate_audience": "인근 공연장 관람객", "event_count": "동시 개최 공연 수",
+    "event_in_hours": "공연 시작까지 남은 시간", "event_ended_hours": "공연 종료 후 경과 시간",
+    "lead_days": "예측 발행 간격", "carry_remaining": "최근 주차 패턴 (전일)",
+    **{f"lag_day_{target}": "최근 주차 패턴 (전일)" for target in TARGETS},
+    **{f"lag_week_{target}": "지난주 같은 요일 패턴" for target in TARGETS},
+}
+FEATURES = ["slot", "dow", "weekend", "holiday", "day_off", "next_off", "year_sin", "year_cos", "gate_id",
+            "event_audience", "event_day_audience", "event_gate_audience", "event_count",
+            "event_in_hours", "event_ended_hours", "lead_days", "carry_remaining",
+            *[f"lag_day_{target}" for target in TARGETS], *[f"lag_week_{target}" for target in TARGETS]]
+ENGINE_VERSION = 11
+# 트리 모델의 학습 대상: "none"은 값 자체, 나머지는 기준 패턴 대비 변화량(잔차)을 학습한다.
+RESIDUAL = "lag_day"
+# True면 1일 전·7일 전 발행 조건별로 모델을 따로 학습한다.
+SPLIT_HORIZON = False
 
 
-def temporal_features(index):
-    minutes = index.hour * 60 + index.minute
-    return pd.DataFrame({
-        "slot": minutes / 15, "dow": index.dayofweek, "weekend": (index.dayofweek >= 5).astype(int),
-        "year_sin": np.sin(2 * np.pi * index.dayofyear / 365.25),
-        "year_cos": np.cos(2 * np.pi * index.dayofyear / 365.25),
-    }, index=index)
+def metrics(actual, estimate):
+    actual = np.asarray(actual, dtype=float)
+    error = actual - np.asarray(estimate, dtype=float)
+    variance = ((actual - actual.mean()) ** 2).sum()
+    return {"mae": round(float(np.abs(error).mean()), 2), "rmse": round(float(np.sqrt(np.mean(error ** 2))), 2),
+            "r2": round(float(1 - (error ** 2).sum() / variance), 3) if variance else None}
+
+
+def classification(actual, predicted):
+    actual, predicted = np.asarray(actual, bool), np.asarray(predicted, bool)
+    hit = int((actual & predicted).sum())
+    precision = hit / predicted.sum() if predicted.sum() else None
+    recall = hit / actual.sum() if actual.sum() else None
+    f1 = 2 * precision * recall / (precision + recall) if precision and recall else None
+    return {"actual_slots": int(actual.sum()), "predicted_slots": int(predicted.sum()),
+            "precision": None if precision is None else round(precision, 3),
+            "recall": None if recall is None else round(recall, 3), "f1": None if f1 is None else round(f1, 3),
+            "accuracy": round(float((actual == predicted).mean()), 4)}
 
 
 class Context:
+    """학습·예측에 쓰는 달력과 공연 정보 (한국체육산업개발 공개자료)."""
+
     def __init__(self, root=RAW):
-        holidays = optional_csv("holidays.csv", ["date", "name"], root)
-        self.holidays = holidays.set_index("date")["name"].to_dict()
-        self.events = optional_csv("events.csv", ["name", "venue", "start_at", "end_at", "known_at"], root)
-        for col in ("start_at", "end_at", "known_at"):
-            self.events[col] = pd.DatetimeIndex([kst(value) for value in self.events[col]], tz=KST)
-        self.events = self.events.sort_values("start_at")
-        if (self.events["end_at"] <= self.events["start_at"]).any():
-            raise ValueError("events.csv에서 종료 시각은 시작보다 늦어야 합니다.")
-        self.weather = optional_csv("weather_forecasts.csv", ["valid_at", "issued_at", *WEATHER], root)
-        for col in ("valid_at", "issued_at"):
-            self.weather[col] = pd.DatetimeIndex([kst(value) for value in self.weather[col]], tz=KST)
-        self.weather = self.weather.sort_values("issued_at")
-        observed_file = "weather_observed_2025.csv" if (root / "weather_observed_2025.csv").is_file() else "weather_observed.csv"
-        observed = optional_csv(observed_file, ["timestamp", *OBSERVED_WEATHER], root)
-        self.observed_weather = observed.set_index(pd.DatetimeIndex([kst(value) for value in observed["timestamp"]], tz=KST))
-        self.observed_weather = self.observed_weather[~self.observed_weather.index.duplicated(keep="last")]
-        self.observed = not self.observed_weather.empty
+        self.root = root
+        self.holidays = load_holidays(root)
+        self.events = EventBook(root, self.holidays)
         self.public_schedule = optional_csv(
             "events_public.csv", ["name", "venue", "first_day", "last_day", "time_text", "url"], root,
         )
@@ -61,223 +82,472 @@ class Context:
         shown = days[(days["first_day"] <= last_day.isoformat()) & (days["last_day"] >= first_day.isoformat())]
         return shown.fillna("").sort_values(["first_day", "venue"]).to_dict(orient="records")
 
-    def event_list(self, start, end, as_of):
-        events = self.events[(self.events["start_at"] < end) & (self.events["end_at"] > start)
-                             & (self.events["known_at"] <= as_of)]
-        return [{"name": str(row.name), "venue": str(row.venue),
-                 "start": row.start_at.isoformat(), "end": row.end_at.isoformat()}
-                for row in events.itertuples(index=False)]
+    def calendar(self, index):
+        days = pd.Index(index.date)
+        off = np.array([day.weekday() >= 5 or day.isoformat() in self.holidays for day in days])
+        next_off = np.array([(day + timedelta(days=1)).weekday() >= 5
+                             or (day + timedelta(days=1)).isoformat() in self.holidays for day in days])
+        return pd.DataFrame({
+            "slot": index.hour * 4 + index.minute // 15, "dow": index.dayofweek,
+            "weekend": (index.dayofweek >= 5).astype(int),
+            "holiday": [int(day.isoformat() in self.holidays) for day in days],
+            "day_off": off.astype(int), "next_off": next_off.astype(int),
+            "year_sin": np.sin(2 * np.pi * index.dayofyear / 365.25),
+            "year_cos": np.cos(2 * np.pi * index.dayofyear / 365.25),
+        }, index=index)
 
-    def features(self, index, as_of, train_with_observed=False):
-        base = temporal_features(index)
-        base["holiday"] = [int(t.date().isoformat() in self.holidays) for t in index]
-        for key in ("near_start", "ongoing", "near_end"):
-            base[key] = 0
-        for e in self.events[self.events["known_at"] <= as_of].itertuples(index=False):
-            base["near_start"] += ((index >= e.start_at - pd.Timedelta(minutes=120)) & (index < e.start_at)).astype(int)
-            base["ongoing"] += ((index >= e.start_at) & (index < e.end_at)).astype(int)
-            base["near_end"] += ((index >= e.end_at) & (index < e.end_at + pd.Timedelta(minutes=120))).astype(int)
-        weather = self.weather[self.weather["issued_at"] <= as_of].drop_duplicates("valid_at", keep="last")
-        if weather.empty:
-            for column in WEATHER:
-                base[column] = np.nan
-        else:
-            hourly = weather.set_index("valid_at").reindex(index.floor("h"))
-            for column in WEATHER:
-                base[column] = pd.to_numeric(hourly[column], errors="coerce").to_numpy()
-        if train_with_observed and self.observed:
-            observations = self.observed_weather.reindex(index.floor("h"))
-            for column in OBSERVED_WEATHER:
-                recorded = pd.to_numeric(observations[column], errors="coerce").to_numpy()
-                base[column] = base[column].fillna(pd.Series(recorded, index=index))
-        return base
-
-
-def metrics(actual, estimate):
-    actual = np.asarray(actual, dtype=float)
-    error = actual - np.asarray(estimate, dtype=float)
-    variance = ((actual - actual.mean()) ** 2).sum()
-    return {"mae": round(float(np.abs(error).mean()), 2), "rmse": round(float(np.sqrt(np.mean(error ** 2))), 2),
-            "r2": round(float(1 - (error ** 2).sum() / variance), 3) if variance else None}
-
-
-def profile(frame, hours, reference, fallback):
-    history = frame[frame["day"] == reference]
-    if history.empty:
-        history = fallback
-    table = history.groupby(["gate", "slot"])[list(TARGETS)].median()
-    coordinates = pd.MultiIndex.from_frame(hours[["gate", "slot"]])
-    return table.reindex(coordinates).reset_index(drop=True)
+    def fingerprint(self):
+        parts = [f"{name}:{(self.root / name).stat().st_mtime_ns}" for name in
+                 ("linked_2025.csv", "events_public.csv", "holidays.csv") if (self.root / name).exists()]
+        return "|".join(parts)
 
 
 class Engine:
-    def __init__(self, history, context):
-        self.history = history
-        self.context = context
-        self.gates = [name for name in GATES if name in set(history.frame["gate"])]
-        frame = history.frame.copy()
-        frame["slot"] = frame.index.hour * 4 + frame.index.minute // 15
-        frame["day"] = frame.index.date
-        self.history_rows = frame
+    def __init__(self, history, context, log=print, residual=None, split_horizon=None):
+        self.history, self.context = history, context
+        self.residual = residual or RESIDUAL
+        self.split_horizon = SPLIT_HORIZON if split_horizon is None else split_horizon
+        frame = history.frame
+        self.gates = [name for name in GATES if name in set(frame["gate"])]
+        self.days = list(history.dates)
+        self.day_set = set(self.days)
+        self.cube = self._cube(frame)
+        self._cache = {}
+        cutoff = max(2, int(len(self.days) * 0.75))
+        self.train_days, self.validation_days = self.days[:cutoff], self.days[cutoff:]
+        self.evaluation_train_days, self.final_train_days = len(self.train_days), len(self.days)
+        self.capacity = self._capacity(frame)
+        self.features = list(FEATURES)
 
-        days = self.history.dates
-        cutoff = max(2, int(len(days) * 0.75))
-        self.validation_days = days[cutoff:]
-        self.evaluation_train_days = len(days[:cutoff])
-        self.final_train_days = len(days)
-        full = [self.sample(day, True, training=True) for day in days]
-        train = full[:cutoff]
-        origin = kst(self.validation_days[0])
-        validation = [self.sample(day, True, available=days[:cutoff], as_of=origin) for day in self.validation_days]
-        train_x, train_y = (pd.concat(values, ignore_index=True) for values in zip(*[(x, y) for x, y, _ in train]))
-        test_x, test_y = (pd.concat(values, ignore_index=True) for values in zip(*[(x, y) for x, y, _ in validation]))
-        evaluation_features = [column for column in train_x if train_x[column].nunique() > 1]
-        # Constant context values cannot affect a model trained with this history.
-        train_x, test_x = train_x[evaluation_features], test_x[evaluation_features]
-        full_x, full_y = (pd.concat(values, ignore_index=True) for values in zip(*[(x, y) for x, y, _ in full]))
-        self.features = [column for column in full_x if full_x[column].nunique() > 1]
-        self.models, self.validation, self.selected, self.recommended = {}, {}, {}, {}
-        self.holdout = pd.DataFrame({
-            "time": pd.Index([t for x, _, _ in validation for t in x.index]),
-            "gate": [GATES[int(value)] for x, _, _ in validation for value in x["gate_id"]],
-        })
-        self.sarimax = self.benchmark_sarimax(frame, days[:cutoff], self.validation_days)
+        log(f"학습 자료 구성: 평가 학습 {len(self.train_days)}일 · 평가 {len(self.validation_days)}일")
+        train_x, train_y = self._dataset(self.train_days, set(self.train_days), HORIZONS)
+        holdout = {}
+        for horizon in HORIZONS:
+            holdout[horizon] = self._dataset(self.validation_days, self.day_set, (horizon,), meta=True)
+        self.validation, self.selected, self.recommended, self.models = {}, {}, {}, {}
+        self.validation_by_horizon, self.recommended_by_horizon = {}, {}
+        predictions = {horizon: {} for horizon in HORIZONS}
         for target in TARGETS:
-            self.validation[target] = {}
-            self.holdout[target] = test_y[target].astype(int)
-            for method in ("previous_day", "previous_week"):
-                by_date = [item[2][method][target] for item in validation]
-                baseline = pd.concat(by_date, ignore_index=True).fillna(0).round().astype(int)
-                self.validation[target][method] = metrics(test_y[target], baseline)
-                self.holdout[f"{method}_{target}"] = baseline
-            candidates = {
-                "xgb": xgb.XGBRegressor(n_estimators=140, max_depth=5, learning_rate=0.075, n_jobs=2, random_state=7),
-                "lgb": LGBMRegressor(n_estimators=140, num_leaves=24, learning_rate=0.075, n_jobs=2, verbosity=-1, random_state=7),
-            }
-            for method, model in candidates.items():
-                model.fit(train_x, train_y[target])
-                prediction = np.maximum(model.predict(test_x), 0).round().astype(int)
-                self.validation[target][method] = metrics(test_y[target], prediction)
-                self.holdout[f"{method}_{target}"] = prediction
-            selected = min(candidates, key=lambda key: self.validation[target][key]["mae"])
-            self.selected[target] = selected
-            self.recommended[target] = min(self.validation[target], key=lambda key: self.validation[target][key]["mae"])
-            self.models[target] = candidates[selected].fit(full_x[self.features], full_y[target])
+            candidates = self._candidates()
+            for method in candidates:
+                log(f"평가 학습 {TARGET_NAMES[target]} · {MODEL_NAMES[method]}")
+                fitted = self._fit(method, train_x, train_y[target], target)
+                for horizon in HORIZONS:
+                    x, _, _ = holdout[horizon]
+                    predictions[horizon][method, target] = self._predict(fitted, x, target, horizon)
+            for horizon in HORIZONS:
+                x, y, meta = holdout[horizon]
+                for method in ("previous_day", "previous_week"):
+                    predictions[horizon][method, target] = meta[f"{method}_{target}"].to_numpy()
+                scores = {method: metrics(y[target], predictions[horizon][method, target])
+                          for method in ("previous_day", "previous_week", "xgb", "lgb")}
+                self.validation_by_horizon.setdefault(horizon, {})[target] = scores
+            scores = self.validation_by_horizon[1][target]
+            self.validation[target] = scores
+            self.selected[target] = min(("xgb", "lgb"), key=lambda key: scores[key]["mae"])
+            self.recommended[target] = min(scores, key=lambda key: scores[key]["mae"])
+            for horizon in HORIZONS:
+                ranked = self.validation_by_horizon[horizon][target]
+                self.recommended_by_horizon.setdefault(horizon, {})[target] = min(ranked, key=lambda key: ranked[key]["mae"])
 
-    def sample(self, day, include_actual=False, available=None, as_of=None, training=False):
-        start = kst(day)
-        index = pd.date_range(start, periods=96, freq="15min")
-        # Leave weather missing on some training dates so forecasts with no issued
-        # weather snapshot have a learned missing-value path.
-        context = self.context.features(index, as_of or start, training and day.toordinal() % 5 != 0)
-        blocks = [context.assign(gate_id=GATES.index(label), gate=label) for label in self.gates]
+        x, y, meta = holdout[1]
+        self.holdout = pd.DataFrame({"time": meta["time"].to_numpy(), "gate": meta["gate"].to_numpy()})
+        for target in TARGETS:
+            self.holdout[target] = y[target].astype(int).to_numpy()
+            for method in ("previous_day", "previous_week", "xgb", "lgb"):
+                self.holdout[f"{method}_{target}"] = np.round(predictions[1][method, target]).astype(int)
+        self.holdout_7 = pd.DataFrame({"time": holdout[7][2]["time"].to_numpy(), "gate": holdout[7][2]["gate"].to_numpy()})
+        for target in TARGETS:
+            self.holdout_7[target] = holdout[7][1][target].astype(int).to_numpy()
+            for method in ("previous_day", "previous_week", "xgb", "lgb"):
+                self.holdout_7[f"{method}_{target}"] = np.round(predictions[7][method, target]).astype(int)
+        self.total_hourly = self._total_hourly()
+        self.congestion_accuracy = self._congestion_accuracy()
+        self.cumulative = self._cumulative_check()
+        log("SARIMAX 비교 (시간별 전체 합계, 일별 롤링)")
+        self.sarimax = self._benchmark_sarimax()
+        self.importance = self._importance(holdout[1][0])
+
+        log("전체 날짜로 최종 학습")
+        full_x, full_y = self._dataset(self.days, self.day_set, HORIZONS)
+        for target in TARGETS:
+            self.models[target] = self._fit(self.selected[target], full_x, full_y[target], target)
+
+    def _fit(self, method, x, y, target):
+        """발행 조건별(또는 공통) 모델. 반환값은 {발행 간격: 모델}."""
+        groups = {h: (x["lead_days"] <= 1) if h == 1 else (x["lead_days"] > 1) for h in HORIZONS}             if self.split_horizon else {h: slice(None) for h in HORIZONS}
+        fitted = {}
+        for horizon, rows in groups.items():
+            if not self.split_horizon and fitted:
+                fitted[horizon] = next(iter(fitted.values()))
+                continue
+            part_x, part_y = x.loc[rows], y.loc[rows]
+            model = self._candidates()[method]
+            fitted[horizon] = model.fit(part_x[self.features], part_y - self.anchor(part_x, target))
+        return fitted
+
+    def _predict(self, fitted, x, target, horizon):
+        model = fitted[1 if horizon <= 1 else 7]
+        return np.maximum(model.predict(x[self.features]) + self.anchor(x, target), 0)
+
+    def anchor(self, x, target):
+        """잔차 학습의 기준값: 전일·전주 같은 시각 실측의 평균 (residual 설정에 따름)."""
+        if self.residual == "none":
+            return np.zeros(len(x))
+        day, week = x[f"lag_day_{target}"].to_numpy(float), x[f"lag_week_{target}"].to_numpy(float)
+        return {"lag_day": day, "lag_week": week}.get(self.residual, (day + week) / 2)
+
+    # ----- 자료 -----
+    def _cube(self, frame):
+        cube = {}
+        gate_position = {gate: i for i, gate in enumerate(self.gates)}
+        values = frame[list(TARGETS)].to_numpy(dtype=float)
+        days = frame.index.date
+        slots = frame.index.hour * 4 + frame.index.minute // 15
+        positions = frame["gate"].map(gate_position).to_numpy()
+        for day in self.days:
+            cube[day] = np.zeros((96, len(self.gates), len(TARGETS)))
+        for (day, slot, position), row in zip(zip(days, slots, positions), values):
+            if day in cube:
+                cube[day][slot, position] = row
+        return cube
+
+    def _capacity(self, frame):
+        """게이트별 기준 수용 대수: 일별 최대 잔류 차량의 99 백분위 (10대 단위 올림)."""
+        result = {}
+        for gate in self.gates:
+            peaks = frame[frame["gate"] == gate]["remaining"].groupby(frame[frame["gate"] == gate].index.date).max()
+            value = float(np.percentile(peaks, 99)) if len(peaks) else 0
+            result[gate] = int(max(10, np.ceil(value / 10) * 10))
+        return result
+
+    def references(self, day, known):
+        """전일·전주 기준 날짜.
+
+        * 전일(D-1)이 있으면 1일 전 발행 구조, 없으면 전일 자리에도 같은 요일 기준을 넣어 7일 전 발행 구조로 맞춘다.
+        * 같은 요일은 1~4주 전 → 1년 전 같은 요일 → 가장 최근 같은 요일 순으로 찾는다.
+        * stale: 최근 4주 안에 같은 요일 관측이 없음 (데이터 범위 밖 예측)."""
+        one = timedelta(days=1)
+        previous = day - one if day - one in known else None
+        week = next((day - timedelta(days=k) for k in (7, 14, 21, 28) if day - timedelta(days=k) in known), None)
+        stale, analog = week is None, False
+        if week is None:
+            week = next((day - timedelta(days=k) for k in (364, 357, 371, 350, 378, 343, 385)
+                         if day - timedelta(days=k) in known), None)
+            analog = week is not None
+        earlier = [item for item in known if item < day]
+        if week is None:
+            same = [item for item in earlier if item.weekday() == day.weekday()]
+            week = max(same) if same else (max(earlier) if earlier else None)
+        if previous is None:
+            previous = week
+        return previous, week, analog, stale
+
+    def _day_features(self, day, known, horizon=None):
+        index = pd.date_range(kst(day), periods=96, freq="15min")
+        base = self.context.calendar(index)
+        events, near = self.context.events.features(index, self.gates)
+        base = pd.concat([base, events], axis=1)
+        previous, week, analog, stale = self.references(day, known)
+        latest = max((item for item in known if item < day), default=None)
+        lead = min(7, (day - latest).days) if latest else 7
+        base["lead_days"] = lead if horizon is None else horizon
+        lag_day = self.cube[previous] if previous in self.cube else np.zeros((96, len(self.gates), len(TARGETS)))
+        lag_week = self.cube[week] if week in self.cube else lag_day
+        # 기준일 자정 직전 재차량 (장기 주차 수준). 1일 전 예측에서는 예측 전날 23:45 실측이다.
+        carry = lag_day[-1, :, TARGETS.index("remaining")]
+        blocks = []
+        for position, gate in enumerate(self.gates):
+            block = base.copy()
+            block["gate_id"] = GATES.index(gate)
+            block["event_gate_audience"] = near[gate]
+            block["carry_remaining"] = carry[position]
+            for t, target in enumerate(TARGETS):
+                block[f"lag_day_{target}"] = lag_day[:, position, t]
+                block[f"lag_week_{target}"] = lag_week[:, position, t]
+            block["gate"] = gate
+            blocks.append(block)
         features = pd.concat(blocks)
-        useful = self.history_rows[self.history_rows["day"] < day]
-        if available is not None:
-            useful = useful[useful["day"].isin(available)]
-        weekday = useful[useful.index.dayofweek == day.weekday()]
-        recent_dates = sorted(set(useful["day"]))[-7:]
-        recent = useful[useful["day"].isin(recent_dates)]
-        daily = profile(useful, features, day - timedelta(days=1), recent)
-        weekly = profile(useful, features, day - timedelta(days=7), weekday if not weekday.empty else recent)
-        for target in TARGETS:
-            today_profile = daily[target].combine_first(weekly[target])
-            week_profile = weekly[target].combine_first(daily[target])
-            features[f"prior_{target}"] = (0.35 * today_profile + 0.65 * week_profile).to_numpy()
-        result = None
-        if include_actual:
-            keys = pd.MultiIndex.from_arrays([features.index, features["gate"]], names=["time", "gate"])
-            actual = self.history_rows.set_index("gate", append=True)
-            result = actual.reindex(keys)[list(TARGETS)].reset_index(drop=True)
-        return features.drop(columns="gate"), result, {"previous_day": daily, "previous_week": weekly}
+        info = {"previous": previous, "week": week, "analog": analog, "stale": stale, "lead": lead}
+        return features, info
 
-    def benchmark_sarimax(self, frame, train_days, test_days):
-        # A continuous series is a prerequisite for this benchmark.
-        if len(train_days) < 21 or any(b - a != timedelta(days=1) for a, b in zip(train_days + test_days, (train_days + test_days)[1:])):
+    def _dataset(self, days, available, horizons, meta=False):
+        xs, ys, metas = [], [], []
+        for day in days:
+            for horizon in horizons:
+                known = {item for item in available if item <= day - timedelta(days=horizon)}
+                if not known:
+                    continue
+                features, _ = self._day_features(day, known, horizon)
+                actual = self.cube[day]
+                xs.append(features.drop(columns="gate"))
+                ys.append(pd.DataFrame({target: actual[:, :, t].T.reshape(-1) for t, target in enumerate(TARGETS)}))
+                if meta:
+                    item = pd.DataFrame({"time": features.index, "gate": features["gate"].to_numpy()})
+                    for t, target in enumerate(TARGETS):
+                        item[f"previous_day_{target}"] = features[f"lag_day_{target}"].to_numpy()
+                        item[f"previous_week_{target}"] = features[f"lag_week_{target}"].to_numpy()
+                    metas.append(item)
+        x = pd.concat(xs, ignore_index=True)
+        y = pd.concat(ys, ignore_index=True)
+        return (x, y, pd.concat(metas, ignore_index=True)) if meta else (x, y)
+
+    @staticmethod
+    def _candidates():
+        return {
+            "xgb": xgb.XGBRegressor(n_estimators=360, max_depth=7, learning_rate=0.06, subsample=0.85,
+                                    colsample_bytree=0.85, tree_method="hist", n_jobs=8, random_state=7),
+            "lgb": LGBMRegressor(n_estimators=360, num_leaves=63, learning_rate=0.06, subsample=0.85, subsample_freq=1,
+                                 colsample_bytree=0.85, n_jobs=8, verbosity=-1, random_state=7),
+        }
+
+    # ----- 평가 보조 -----
+    def _total_hourly(self):
+        rows = self.holdout.copy()
+        rows["hour"] = pd.DatetimeIndex(rows["time"]).floor("h")
+        result = {}
+        for target in TARGETS:
+            columns = [target] + [f"{method}_{target}" for method in ("previous_day", "previous_week", "xgb", "lgb")]
+            total = rows.groupby("time")[columns].sum()
+            total["hour"] = total.index.floor("h")
+            how = "last" if target == "remaining" else "sum"
+            hourly = total.groupby("hour")[columns].agg(how)
+            result[target] = {method: metrics(hourly[target], hourly[f"{method}_{target}"])
+                              for method in ("previous_day", "previous_week", "xgb", "lgb")}
+        return result
+
+    def _congestion_accuracy(self, busy=0.85):
+        result = {}
+        rows = self.holdout
+        method = self.selected["remaining"]
+        for gate in self.gates[:3]:
+            part = rows[rows["gate"] == gate]
+            limit = self.capacity[gate] * busy
+            peaks = part.assign(day=pd.DatetimeIndex(part["time"]).date).groupby("day")
+            actual_peak = peaks.apply(lambda g: g.loc[g["remaining"].idxmax(), "time"], include_groups=False)
+            predicted_peak = peaks.apply(lambda g: g.loc[g[f"{method}_remaining"].idxmax(), "time"], include_groups=False)
+            gap = (pd.DatetimeIndex(predicted_peak) - pd.DatetimeIndex(actual_peak)).total_seconds() / 60
+            result[gate] = {**classification(part["remaining"] >= limit, part[f"{method}_remaining"] >= limit),
+                            "threshold": round(limit), "peak_time_error_median_minutes": round(float(np.median(np.abs(gap))), 1)}
+        return result
+
+    def _cumulative_check(self):
+        """잔류 차량을 직접 예측한 값과, 입차·출차 예측을 누적해 계산한 값을 전체 합계에서 비교한다."""
+        rows = self.holdout
+        direct, stacked, actual = [], [], []
+        entries_method, exits_method = self.selected["entries"], self.selected["exits"]
+        remaining_method = self.selected["remaining"]
+        total = rows.groupby("time")[["remaining", "entries", "exits", f"{remaining_method}_remaining",
+                                      f"{entries_method}_entries", f"{exits_method}_exits"]].sum()
+        for day in self.validation_days:
+            previous = day - timedelta(days=1)
+            if previous not in self.cube:
+                continue
+            start = self.cube[previous][-1, :, TARGETS.index("remaining")].sum()
+            part = total[pd.DatetimeIndex(total.index).date == day]
+            flow = (part[f"{entries_method}_entries"] - part[f"{exits_method}_exits"]).cumsum()
+            stacked.append(np.maximum(start + flow.to_numpy(), 0))
+            direct.append(part[f"{remaining_method}_remaining"].to_numpy())
+            actual.append(part["remaining"].to_numpy())
+        if not actual:
+            return None
+        actual, direct, stacked = map(np.concatenate, (actual, direct, stacked))
+        return {"direct": metrics(actual, direct), "cumulative": metrics(actual, stacked),
+                "direct_model": MODEL_NAMES[remaining_method],
+                "flow_models": f"{MODEL_NAMES[entries_method]} 입차 · {MODEL_NAMES[exits_method]} 출차"}
+
+    def _sarimax_window(self):
+        """SARIMAX는 연속된 날짜가 필요하다. 평가 첫날을 포함하는 연속 구간에서 앞쪽을 학습, 평가 기간과 겹치는 날을 검증한다."""
+        runs, current = [], [self.days[0]]
+        for previous, day in zip(self.days, self.days[1:]):
+            if day - previous == timedelta(days=1):
+                current.append(day)
+            else:
+                runs.append(current)
+                current = [day]
+        runs.append(current)
+        validation = set(self.validation_days)
+        for run in runs:
+            train = [day for day in run if day not in validation]
+            test = [day for day in run if day in validation]
+            if len(train) >= 21 and test and all(day < test[0] for day in train):
+                return run, len(train)
+        return None, 0
+
+    def _benchmark_sarimax(self):
+        days, train_count = self._sarimax_window()
+        if not days:
             return {"status": "insufficient_contiguous_days", "scope": "시간별 전체 출입구 합계"}
         from statsmodels.tsa.statespace.sarimax import SARIMAX
 
-        quarter_hour = frame.groupby(level="time")[list(TARGETS)].sum()
-        hourly = quarter_hour.resample("h").agg({"entries": "sum", "exits": "sum", "remaining": "last"})
-        beginning, validation_start = kst(train_days[0]), kst(test_days[0])
-        end = kst(test_days[-1] + timedelta(days=1))
-        train = hourly[(hourly.index >= beginning) & (hourly.index < validation_start)]
-        test = hourly[(hourly.index >= validation_start) & (hourly.index < end)]
-        cols = ["weekend", "hour_sin", "hour_cos"]
-        def exog(index):
-            return pd.DataFrame({"weekend": (index.dayofweek >= 5).astype(float),
-                                 "hour_sin": np.sin(2 * np.pi * index.hour / 24),
-                                 "hour_cos": np.cos(2 * np.pi * index.hour / 24)}, index=index)[cols]
+        index = pd.date_range(kst(days[0]), kst(days[-1] + timedelta(days=1)), freq="h", inclusive="left")
+        totals = {target: np.concatenate([
+            (self.cube[day][:, :, t].sum(axis=1).reshape(24, 4).sum(axis=1) if target != "remaining"
+             else self.cube[day][:, :, t].sum(axis=1).reshape(24, 4)[:, -1]) for day in days])
+            for t, target in enumerate(TARGETS)}
+        calendar = self.context.calendar(index)
+        events, _ = self.context.events.features(index, [])
+        exog = pd.get_dummies(index.hour, prefix="h", drop_first=True, dtype=float)
+        exog.index = index
+        exog["day_off"] = calendar["day_off"].to_numpy(dtype=float)
+        exog["audience"] = events["event_audience"].to_numpy() / 10000
+        split = train_count * 24
         result = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             for target in TARGETS:
-                scale = max(float(train[target].std()), 1)
-                model = SARIMAX(train[target] / scale, exog=exog(train.index), order=(1, 0, 0), trend="c")
+                series = pd.Series(totals[target], index=index)
+                scale = max(float(series.iloc[:split].std()), 1.0)
                 try:
-                    fitted = model.fit(disp=False, maxiter=75)
-                except np.linalg.LinAlgError:
+                    fitted = SARIMAX(series.iloc[:split] / scale, exog=exog.iloc[:split], order=(2, 0, 0),
+                                     trend="c").fit(disp=False, maxiter=60)
+                except (np.linalg.LinAlgError, ValueError):
                     continue
-                if fitted.mle_retvals.get("converged") is False:
-                    continue
-                future = fitted.forecast(len(test), exog=exog(test.index)) * scale
-                result[target] = metrics(test[target], np.maximum(future, 0))
-        return {"status": "evaluated" if result else "did_not_converge",
-                "scope": "시간별 전체 출입구 합계", "metrics": result}
+                forecasts = []
+                for start in range(split, len(series), 24):
+                    stop = start + 24
+                    future = fitted.forecast(24, exog=exog.iloc[start:stop])
+                    forecasts.append(np.maximum(future.to_numpy() * scale, 0))
+                    fitted = fitted.extend(series.iloc[start:stop] / scale, exog=exog.iloc[start:stop])
+                result[target] = metrics(series.iloc[split:], np.concatenate(forecasts))
+        test_days = days[train_count:]
+        same_days = {}
+        rows = self.holdout[pd.Index(pd.DatetimeIndex(self.holdout["time"]).date).isin(test_days)]
+        for target in TARGETS:
+            columns = [target] + [f"{method}_{target}" for method in ("previous_day", "previous_week", "xgb", "lgb")]
+            total = rows.groupby("time")[columns].sum()
+            hourly = total.groupby(total.index.floor("h"))[columns].agg("last" if target == "remaining" else "sum")
+            same_days[target] = {method: metrics(hourly[target], hourly[f"{method}_{target}"])
+                                 for method in ("previous_day", "previous_week", "xgb", "lgb")}
+        return {"status": "evaluated" if result else "did_not_converge", "scope": "시간별 전체 출입구 합계 · 1일 전 롤링",
+                "metrics": result, "order": "SARIMAX(2,0,0) + 시간대·휴일·공연 관람객",
+                "train": [days[0].isoformat(), days[train_count - 1].isoformat()],
+                "test": [test_days[0].isoformat(), test_days[-1].isoformat()], "same_days": same_days}
 
-    @lru_cache(maxsize=64)
+    def _importance(self, frame):
+        """평가 기간 입력 표본. 전역 SHAP 중요도는 최종 모델로 처음 요청될 때 계산한다."""
+        sample = frame[self.features]
+        self._importance_sample = sample.sample(20000, random_state=7) if len(sample) > 20000 else sample
+        return dict.fromkeys(TARGETS)
+
+    def global_importance(self, target):
+        if self.importance.get(target) is None:
+            contributions = self._contributions(target, self._importance_sample)
+            grouped = {}
+            for feature, values in zip(self.features, np.abs(contributions[:, :-1]).mean(axis=0)):
+                grouped[GROUPS[feature]] = grouped.get(GROUPS[feature], 0.0) + float(values)
+            self.importance[target] = [{"label": label, "value": round(value, 3)}
+                                       for label, value in sorted(grouped.items(), key=lambda pair: -pair[1])]
+        return self.importance[target]
+
+    def _contributions(self, target, frame, lead=1):
+        model, method = self.models[target][1 if lead <= 1 else 7], self.selected[target]
+        if method == "xgb":
+            return model.get_booster().predict(xgb.DMatrix(frame[self.features]), pred_contribs=True)
+        return model.booster_.predict(frame[self.features], pred_contrib=True)
+
+    # ----- 서비스 예측 -----
+    def known_for(self, day, issued):
+        cutoff = min(issued.date(), day)
+        return {item for item in self.days if item < cutoff}
+
     def forecast_day(self, day, issued):
-        fixed = tuple(d for d in self.history.dates if d < issued.date())
-        # Forecast requests over the source's historical period are retrospective visualizations.
-        if issued.date() <= self.history.dates[-1]:
-            fixed = tuple(self.history.dates)
-            profile_day = self.history.dates[-1] + timedelta(days=7 + (day.weekday() - self.history.dates[-1].weekday()) % 7)
-            template, _, baselines = self.sample(profile_day, available=fixed, as_of=issued)
-            features, _, _ = self.sample(day, available=fixed, as_of=issued)
-            for target in TARGETS:
-                features[f"prior_{target}"] = template[f"prior_{target}"].to_numpy()
-        else:
-            features, _, baselines = self.sample(day, available=fixed, as_of=issued)
-        x = features[self.features]
-        predictions = pd.DataFrame(
-            {target: np.maximum(self.models[target].predict(x), 0).round().astype(int) for target in TARGETS},
-            index=x.index,
-        )
-        predictions["gate"] = np.repeat(self.gates, 96)
-        predictions.index.name = "time"
-        return predictions, x, baselines
+        known = self.known_for(day, issued)
+        key = (day, max(known) if known else None)
+        if key not in self._cache:
+            features, info = self._day_features(day, known)
+            x = features.drop(columns="gate")[self.features]
+            predictions = pd.DataFrame(
+                {target: self._predict(self.models[target], x, target, info["lead"]).round().astype(int)
+                 for target in TARGETS}, index=x.index)
+            predictions["gate"] = features["gate"].to_numpy()
+            predictions.index.name = "time"
+            baselines = {}
+            for method, prefix in (("previous_day", "lag_day"), ("previous_week", "lag_week")):
+                baselines[method] = pd.DataFrame({target: features[f"{prefix}_{target}"].to_numpy() for target in TARGETS},
+                                                 index=x.index)
+            if len(self._cache) > 256:
+                self._cache.clear()
+            self._cache[key] = (predictions, x, baselines, info)
+        return self._cache[key]
 
     def forecast(self, day, days=1, issued=None, method="recommended"):
         cutoff = issued or kst(day)
         results = []
         for offset in range(days):
-            prediction, _, baselines = self.forecast_day(day + timedelta(days=offset), cutoff)
+            prediction, _, baselines, info = self.forecast_day(day + timedelta(days=offset), cutoff)
             prediction = prediction.copy()
             for target in TARGETS:
-                selection = self.recommended[target] if method == "recommended" else method
+                selection = self.method_for(info["lead"], info["stale"])[target] if method == "recommended" else method
                 if selection in baselines:
-                    prediction[target] = baselines[selection][target].fillna(0).round().astype(int).to_numpy()
+                    prediction[target] = baselines[selection][target].round().astype(int).to_numpy()
             results.append(prediction)
         return pd.concat(results)
 
+    def method_for(self, lead, stale=False):
+        """예측 발행 간격이 하루면 1일 전 평가, 7일 이내면 7일 전 평가에서 가장 정확했던 방식.
+
+        최근 4주 안에 같은 요일 관측이 없는 날(데이터 범위 밖)은 전일·전주 기준이 평가된 조건이 아니므로
+        달력·계절·공연 일정을 함께 쓰는 AI 모델을 쓴다."""
+        if stale:
+            return dict(self.selected)
+        return self.recommended_by_horizon[1 if lead <= 1 else 7]
+
+    def reference_info(self, day, issued):
+        _, _, _, info = self.forecast_day(day, issued)
+        return {"previous": info["previous"].isoformat() if info["previous"] else None,
+                "week": info["week"].isoformat() if info["week"] else None,
+                "analog": info["analog"], "stale": info["stale"], "lead_days": info["lead"],
+                "methods": {target: MODEL_NAMES[name] for target, name in self.method_for(info["lead"], info["stale"]).items()}}
+
     def explain(self, day, gate, slot, target, issued):
-        predictions, x, _ = self.forecast_day(day, issued)
+        predictions, x, _, info = self.forecast_day(day, issued)
         index = self.gates.index(gate) * 96 + slot
         observation = x.iloc[[index]]
-        model, method = self.models[target], self.selected[target]
-        if method == "xgb":
-            contribution = model.get_booster().predict(xgb.DMatrix(observation), pred_contribs=True)[0]
-        else:
-            contribution = model.booster_.predict(observation, pred_contrib=True)[0]
+        contribution = self._contributions(target, observation, info["lead"])[0]
         combined = {}
         for feature, value in zip(self.features, contribution[:-1]):
-            label = LABELS[feature]
+            label = GROUPS[feature]
             combined[label] = combined.get(label, 0.0) + float(value)
+        capacity = self.capacity.get(gate) or None
+        anchor = float(self.anchor(observation, target)[0])
         return {
-            "model": MODEL_NAMES[method], "base": round(float(contribution[-1]), 2),
-            "raw": round(float(sum(contribution)), 2),
+            "model": MODEL_NAMES[self.selected[target]], "anchor": round(anchor, 2),
+            "anchor_label": {"none": None, "lag_day": "전일 같은 시각", "lag_week": "지난주 같은 요일·시각"}.get(self.residual, "전일·전주 같은 시각 평균"),
+            "base": round(anchor + float(contribution[-1]), 2),
+            "raw": round(anchor + float(sum(contribution)), 2), "capacity": capacity,
             "prediction": int(predictions.iloc[index][target]),
             "time": predictions.index[index].isoformat(),
-            "factors": [{"label": name, "value": round(value, 2)}
+            "inputs": {"event_audience": float(observation["event_audience"].iloc[0]),
+                       "event_count": float(observation["event_count"].iloc[0]),
+                       "day_off": int(observation["day_off"].iloc[0])},
+            "factors": [{"label": name, "value": round(value, 2),
+                         "percent": round(value / capacity * 100, 1) if capacity and target == "remaining" else None}
                         for name, value in sorted(combined.items(), key=lambda pair: abs(pair[1]), reverse=True)],
         }
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_cache"] = {}
+        return state
+
+
+def engine_cache_key(history_key, context):
+    text = f"{ENGINE_VERSION}|{history_key}|{context.fingerprint()}"
+    return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def load_engine(history, history_key, context, cache_dir=PROCESSED, log=print):
+    target = cache_dir / f"engine-{engine_cache_key(history_key, context)}.pkl"
+    if target.is_file():
+        with target.open("rb") as stream:
+            engine = pickle.load(stream)
+        engine.context = context
+        return engine
+    engine = Engine(history, context, log=log)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".part")
+    with temporary.open("wb") as stream:
+        pickle.dump(engine, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    temporary.replace(target)
+    return engine

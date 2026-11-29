@@ -1,8 +1,10 @@
 import csv
 import codecs
+import hashlib
 import io
+import pickle
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +15,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
+PROCESSED = ROOT / "data" / "processed"
 KST = "Asia/Seoul"
 GATES = ("동2문", "남2문", "북2문", "남3문", "남4문", "서1문", "서2문", "기타")
 MAIN_GATES = GATES[:3]
@@ -118,10 +121,67 @@ class History:
     demo: bool = False
 
 
+LANE = re.compile(r"(입구|출구)\s*#?\s*(\d+)|CMB")
+
+
+def lane_name(value):
+    match = LANE.search(str(value))
+    if not match:
+        return None
+    return "정산(CMB)" if match[0] == "CMB" else f"{match[1]} #{match[2]}"
+
+
+def lane_summary(counter, gates):
+    """차로별 15분 처리 대수 분포. 관측 최대값은 처리 능력의 하한으로 본다."""
+    by_lane = defaultdict(list)
+    for (_, gate_label, lane), value in counter.items():
+        by_lane[gate_label, lane].append(value)
+    result = {}
+    for gate_label in gates:
+        lanes = []
+        for (owner, lane), values in sorted(by_lane.items()):
+            if owner != gate_label or lane is None:
+                continue
+            values = np.sort(np.array(values))
+            lanes.append({"lane": lane, "p95": int(np.percentile(values, 95)), "p99": int(np.percentile(values, 99)),
+                          "peak": int(round(values[-10:].mean())), "max": int(values[-1]),
+                          "active_quarters": int(len(values))})
+        result[gate_label] = lanes
+    return result
+
+
+CACHE_VERSION = 3
+
+
+def history_cache_key(path, year):
+    path = Path(path)
+    files = sorted(path.iterdir()) if path.is_dir() else [path]
+    parts = [f"{CACHE_VERSION}:{year}"] + [f"{item.name}:{item.stat().st_size}:{item.stat().st_mtime_ns}"
+                                          for item in files if item.is_file()]
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+
+
+def load_history(path, year=DEFAULT_YEAR, cache_dir=PROCESSED):
+    """입출차 원본을 읽고, 같은 원본이면 data/processed의 캐시를 쓴다."""
+    target = cache_dir / f"history-{history_cache_key(path, year)}.pkl"
+    if target.is_file():
+        with target.open("rb") as stream:
+            return pickle.load(stream)
+    history = read_history(path, year)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".part")
+    with temporary.open("wb") as stream:
+        pickle.dump(history, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    temporary.replace(target)
+    return history
+
+
 def read_history(path, year=DEFAULT_YEAR):
     path = Path(path)
     counts = Counter()
     arrivals, exits, arrivals_by_cohort, exits_by_cohort = (Counter() for _ in range(4))
+    exit_lanes, entry_lanes = Counter(), Counter()
+    durations = []
     seen_days = set()
     observed_gates = set()
     first = date(year, 1, 1)
@@ -156,6 +216,7 @@ def read_history(path, year=DEFAULT_YEAR):
             observed_gates.add(entry_gate)
             starts = quarter(entry)
             arrivals[starts, entry_gate] += 1
+            entry_lanes[starts, entry_gate, lane_name(ingate)] += 1
             try:
                 departure = local_datetime(outtime)
                 if departure < entry:
@@ -170,6 +231,9 @@ def read_history(path, year=DEFAULT_YEAR):
             observed_gates.add(exit_gate)
             ends = quarter(departure)
             exits[ends, exit_gate] += 1
+            exit_lanes[ends, exit_gate, lane_name(outgate)] += 1
+            if len(durations) < 400000 or counts["paired"] % 5 == 0:
+                durations.append((departure - entry).total_seconds() / 60)
             arrivals_by_cohort[starts, entry_gate] += 1
             exits_by_cohort[ends, entry_gate] += 1
         seen_days.update(source_days)
@@ -210,10 +274,13 @@ def read_history(path, year=DEFAULT_YEAR):
     series = pd.concat(frames).sort_index()
     series.index.name = "time"
     counts.update({"observed_days": len(seen_days), "usable_days": len(dates)})
+    minutes = np.array(durations) if durations else np.array([0.0])
     return History(
         series[pd.Index(series.index.date).isin(dates)],
         dates,
         {**counts, "start": min(seen_days).isoformat(), "end": max(seen_days).isoformat(),
+         "lanes": {"exit": lane_summary(exit_lanes, gates), "entry": lane_summary(entry_lanes, gates)},
+         "stay_minutes": {"median": round(float(np.median(minutes)), 1), "p90": round(float(np.percentile(minutes, 90)), 1)},
          "coverage": coverage, "year": year, "calendar_days": total_days,
          "full_year": set(dates) == calendar,
          "monthly_days": dict(sorted(Counter(day.strftime("%Y-%m") for day in dates).items())),

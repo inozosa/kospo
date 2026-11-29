@@ -447,7 +447,7 @@ function Evaluation({ status }) {
       <Card title="전체 합계 · 시간별 비교" detail="모든 출입구를 합친 시간별 값 · 평가 기간 전체 (1일 전)">
         <MethodTable rows={total} />
         {scores.sarimax.status === 'evaluated' && scores.sarimax.metrics[target] && <>
-          <div className="card-footnote">SARIMAX는 연속된 날짜가 필요해 {scores.sarimax.train[0]}~{scores.sarimax.train[1]}로 학습하고 {scores.sarimax.test[0]}~{scores.sarimax.test[1]}를 하루씩 롤링 예측했습니다. 아래는 같은 날짜의 비교입니다.</div>
+          <div className="card-footnote">SARIMAX는 이어진 시계열이 필요해 {scores.sarimax.train[0]}~{scores.sarimax.train[1]}로 학습하고 {scores.sarimax.test[0]}~{scores.sarimax.test[1]}를 하루씩 롤링 예측했습니다.{scores.sarimax.gap_days ? ` 원본에 없는 말일 ${scores.sarimax.gap_days}일은 결측으로 두었습니다.` : ''} 아래는 같은 날짜의 비교입니다.</div>
           <MethodTable rows={{ ...scores.sarimax.same_days[target], sarimax: scores.sarimax.metrics[target] }} />
           <div className="card-footnote">{scores.sarimax.order}</div>
         </>}

@@ -37,7 +37,7 @@ FEATURES = ["slot", "dow", "weekend", "holiday", "day_off", "next_off", "year_si
             "event_audience", "event_day_audience", "event_gate_audience", "event_count",
             "event_in_hours", "event_ended_hours", "lead_days", "carry_remaining",
             *[f"lag_day_{target}" for target in TARGETS], *[f"lag_week_{target}" for target in TARGETS]]
-ENGINE_VERSION = 11
+ENGINE_VERSION = 12
 # 트리 모델의 학습 대상: "none"은 값 자체, 나머지는 기준 패턴 대비 변화량(잔차)을 학습한다.
 RESIDUAL = "lag_day"
 # True면 1일 전·7일 전 발행 조건별로 모델을 따로 학습한다.
@@ -356,11 +356,13 @@ class Engine:
                 "direct_model": MODEL_NAMES[remaining_method],
                 "flow_models": f"{MODEL_NAMES[entries_method]} 입차 · {MODEL_NAMES[exits_method]} 출차"}
 
-    def _sarimax_window(self):
-        """SARIMAX는 연속된 날짜가 필요하다. 평가 첫날을 포함하는 연속 구간에서 앞쪽을 학습, 평가 기간과 겹치는 날을 검증한다."""
+    def _sarimax_window(self, max_gap=1):
+        """SARIMAX는 이어진 시계열이 필요하다. 원본에 매달 말일이 없으므로 max_gap일 이하의 빈 날은 결측으로 두고
+        잇는다(상태공간 칼만 필터가 결측 관측을 건너뛴다). 평가 첫날을 포함하는 구간에서 앞쪽을 학습,
+        평가 기간과 겹치는 날을 검증한다. 반환: 구간의 관측일, 마지막 학습일."""
         runs, current = [], [self.days[0]]
         for previous, day in zip(self.days, self.days[1:]):
-            if day - previous == timedelta(days=1):
+            if (day - previous).days <= max_gap + 1:
                 current.append(day)
             else:
                 runs.append(current)
@@ -371,19 +373,23 @@ class Engine:
             train = [day for day in run if day not in validation]
             test = [day for day in run if day in validation]
             if len(train) >= 21 and test and all(day < test[0] for day in train):
-                return run, len(train)
-        return None, 0
+                return run, train[-1]
+        return None, None
 
     def _benchmark_sarimax(self):
-        days, train_count = self._sarimax_window()
+        days, last_train = self._sarimax_window()
         if not days:
             return {"status": "insufficient_contiguous_days", "scope": "시간별 전체 출입구 합계"}
         from statsmodels.tsa.statespace.sarimax import SARIMAX
 
+        observed = set(days)
+        span = [moment.date() for moment in pd.date_range(days[0], days[-1], freq="D")]
         index = pd.date_range(kst(days[0]), kst(days[-1] + timedelta(days=1)), freq="h", inclusive="left")
+        blank = np.full(24, np.nan)
         totals = {target: np.concatenate([
+            blank if day not in observed else
             (self.cube[day][:, :, t].sum(axis=1).reshape(24, 4).sum(axis=1) if target != "remaining"
-             else self.cube[day][:, :, t].sum(axis=1).reshape(24, 4)[:, -1]) for day in days])
+             else self.cube[day][:, :, t].sum(axis=1).reshape(24, 4)[:, -1]) for day in span])
             for t, target in enumerate(TARGETS)}
         calendar = self.context.calendar(index)
         events, _ = self.context.events.features(index, [])
@@ -391,7 +397,7 @@ class Engine:
         exog.index = index
         exog["day_off"] = calendar["day_off"].to_numpy(dtype=float)
         exog["audience"] = events["event_audience"].to_numpy() / 10000
-        split = train_count * 24
+        split = (span.index(last_train) + 1) * 24
         result = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -409,8 +415,10 @@ class Engine:
                     future = fitted.forecast(24, exog=exog.iloc[start:stop])
                     forecasts.append(np.maximum(future.to_numpy() * scale, 0))
                     fitted = fitted.extend(series.iloc[start:stop] / scale, exog=exog.iloc[start:stop])
-                result[target] = metrics(series.iloc[split:], np.concatenate(forecasts))
-        test_days = days[train_count:]
+                actual = series.iloc[split:].to_numpy()
+                seen = ~np.isnan(actual)
+                result[target] = metrics(actual[seen], np.concatenate(forecasts)[seen])
+        test_days = [day for day in days if day > last_train]
         same_days = {}
         rows = self.holdout[pd.Index(pd.DatetimeIndex(self.holdout["time"]).date).isin(test_days)]
         for target in TARGETS:
@@ -421,8 +429,9 @@ class Engine:
                                  for method in ("previous_day", "previous_week", "xgb", "lgb")}
         return {"status": "evaluated" if result else "did_not_converge", "scope": "시간별 전체 출입구 합계 · 1일 전 롤링",
                 "metrics": result, "order": "SARIMAX(2,0,0) + 시간대·휴일·공연 관람객",
-                "train": [days[0].isoformat(), days[train_count - 1].isoformat()],
-                "test": [test_days[0].isoformat(), test_days[-1].isoformat()], "same_days": same_days}
+                "train": [days[0].isoformat(), last_train.isoformat()],
+                "test": [test_days[0].isoformat(), test_days[-1].isoformat()],
+                "gap_days": len(span) - len(days), "same_days": same_days}
 
     def _importance(self, frame):
         """평가 기간 입력 표본. 전역 SHAP 중요도는 최종 모델로 처음 요청될 때 계산한다."""

@@ -34,6 +34,9 @@ KCISA_LINKED = "API_CPM_009"    # 2025 차량입출차·공연·날씨 연계 �
 KCISA_GAP = 5.4
 INOUT_PAGES = RAW / "kcisa_inout_pages"
 INOUT_COLUMNS = ("local_id", "entry_gate", "entry_at", "exit_gate", "exit_at")
+# 뒤쪽 페이지는 한 번에 조회하면 게이트웨이 한도(60초)를 넘는다. 시간 초과된 구간은 이 크기 순서로 나눠 다시 받는다.
+# 각 크기가 앞 크기를 나누어떨어지게 해야 조각의 시작 위치가 pageNo로 표현된다.
+CHUNK_SIZES = (10000, 1000, 500, 250, 125, 25)
 LINKED_COLUMNS = ("timestamp", "performances", "performance_count", "audience")
 _last_call = [0.0]
 _call_lock = threading.Lock()
@@ -91,7 +94,12 @@ def download_bulk(destination):
         temporary.unlink(missing_ok=True)
 
 
-def kcisa_page(api, key, page, rows):
+class SlowPage(Exception):
+    """게이트웨이 시간 초과(504). 더 작은 단위로 나눠 받아야 한다."""
+
+
+def kcisa_page(api, key, page, rows, split=False):
+    """split이면 504를 재시도하지 않고 SlowPage로 알려 호출한 쪽이 나눠 받게 한다."""
     url = f"{KCISA}/{api}/request?" + urlencode({"serviceKey": key, "numOfRows": rows, "pageNo": page})
     for attempt in range(20):
         # 호출 시작 간격을 프로세스 전체에서 KCISA_GAP초 이상으로 유지한다 (응답 대기는 겹칠 수 있음).
@@ -105,6 +113,8 @@ def kcisa_page(api, key, page, rows):
                          timeout=300) as response:
                 data = json.load(response)
         except HTTPError as exc:
+            if exc.code == 504 and split:
+                raise SlowPage(f"{rows}행 {page}페이지") from None
             if exc.code in (429, 500, 502, 503, 504):
                 continue
             raise
@@ -121,42 +131,109 @@ def kcisa_page(api, key, page, rows):
     raise ValueError(f"KCISA {api} {page}페이지를 받지 못했습니다.")
 
 
-def download_inout(key, pages=INOUT_PAGES, rows=10000, workers=3, passes=2):
-    """2025 입출차 전체를 페이지별 CSV로 받는다. 중단되면 받은 페이지를 건너뛰고 이어 받는다.
+def download_inout(key, pages=INOUT_PAGES, rows=CHUNK_SIZES[0], workers=8, passes=3):
+    """2025 입출차 전체를 페이지별 CSV(p0001.csv …, 10,000행)로 받는다. 중단되면 받은 부분부터 이어 받는다.
 
-    뒤쪽 페이지일수록 응답이 느려(페이지당 1분 안팎) 호출 시작 간격은 지키면서 요청을 겹쳐 보낸다.
-    실패한 페이지는 다음 회차에서 다시 받는다."""
+    뒤쪽 페이지는 한 번에 조회하면 게이트웨이 한도(60초)를 넘는다. 시간 초과된 구간은 CHUNK_SIZES 순서로
+    나눠 chunks/에 받고, 한 페이지가 다 모이면 페이지 파일로 합친다. 호출 시작 간격은 지키면서 요청을 겹쳐 보낸다.
+    끝내 받지 못한 조각은 다음 회차에서 다시 받는다."""
     pages.mkdir(parents=True, exist_ok=True)
+    chunks = pages / "chunks"
     _, total = kcisa_page(KCISA_INOUT, key, 1, 1)
     count = -(-total // rows)
-
-    def fetch(page):
-        try:
-            fetch_inout_page(key, pages, page, rows, count)
-        except (ValueError, OSError) as exc:
-            print(f"입출차 {page}페이지 재시도 예정: {exc}", flush=True)
-
     for _ in range(passes):
         missing = [page for page in range(1, count + 1) if not (pages / f"p{page:04}.csv").is_file()]
         if not missing:
             break
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(fetch, missing))
+        saved = saved_chunks(chunks)
+        tasks = [task for page in missing
+                 for task in pending_chunks(saved, (page - 1) * rows, rows, min(page * rows, total))]
+        while tasks:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                rounds = pool.map(lambda task: fetch_inout_chunk(key, chunks, *task, total), tasks)
+                tasks = [part for parts in rounds for part in parts]
+        saved = saved_chunks(chunks)
+        for page in missing:
+            assemble_page(pages, chunks, saved, page, rows, total)
     missing = [page for page in range(1, count + 1) if not (pages / f"p{page:04}.csv").is_file()]
     return total, missing
 
 
-def fetch_inout_page(key, pages, page, rows, count):
-    target = pages / f"p{page:04}.csv"
-    items, _ = kcisa_page(KCISA_INOUT, key, page, rows)
+def saved_chunks(chunks):
+    """받아 둔 조각 {시작 위치: 가장 큰 크기}. 파일 이름은 '시작위치+크기.csv'."""
+    saved = {}
+    for part in chunks.glob("*+*.csv"):
+        start, size = map(int, part.stem.split("+"))
+        saved[start] = max(size, saved.get(start, 0))
+    return saved
+
+
+def chunk_tiling(saved, start, end):
+    """[start, end)를 이어 덮는 받은 조각 목록. 하나라도 비면 None.
+
+    조각 크기가 서로 나누어떨어지고 시작 위치가 크기의 배수라 같은 위치의 가장 큰 조각을 고르면 된다."""
+    parts, position = [], start
+    while position < end:
+        if position not in saved:
+            return None
+        parts.append((position, saved[position]))
+        position += saved[position]
+    return parts
+
+
+def pending_chunks(saved, start, size, end):
+    """[start, min(start + size, end)) 중 아직 받지 않은 조각. 일부를 받아 둔 구간은 다음 크기로 나눠 살핀다."""
+    stop = min(start + size, end)
+    if chunk_tiling(saved, start, stop) is not None:
+        return []
+    smaller = next((value for value in CHUNK_SIZES if value < size), None)
+    if smaller is None or not any(start <= offset < stop for offset in saved):
+        return [(start, size)]
+    return [task for offset in range(start, stop, smaller) for task in pending_chunks(saved, offset, smaller, end)]
+
+
+def inout_record(item):
+    match = DESCRIPTION.search(item.get("DESCRIPTION") or "")
+    ingate, intime, outgate, outtime = match.groups() if match else ("", item.get("ISSUED_DATE") or "", "", "")
+    return {"local_id": item.get("LOCAL_ID"), "entry_gate": ingate.strip(), "entry_at": intime.strip(),
+            "exit_gate": outgate.strip(), "exit_at": outtime.strip()}
+
+
+def fetch_inout_chunk(key, chunks, start, size, total):
+    """start번째 기록부터 size행을 받아 chunks/에 저장한다. 시간 초과면 더 작은 조각들을 돌려준다."""
+    smaller = next((value for value in CHUNK_SIZES if value < size), None)
+    began = time.monotonic()
+    try:
+        items, _ = kcisa_page(KCISA_INOUT, key, start // size + 1, size, split=smaller is not None)
+    except SlowPage:
+        print(f"입출차 {start:,}~ {size:,}행 시간 초과 → {smaller:,}행씩 나눔", flush=True)
+        return [(offset, smaller) for offset in range(start, min(start + size, total), smaller)]
+    except (ValueError, OSError) as exc:
+        print(f"입출차 {start:,}~ {size:,}행 다음 회차에 재시도: {exc}", flush=True)
+        return []
+    if len(items) != min(size, total - start):
+        print(f"입출차 {start:,}~ {size:,}행 중 {len(items):,}행만 와서 다음 회차에 재시도", flush=True)
+        return []
+    write_csv(chunks / f"{start:07}+{size}.csv", INOUT_COLUMNS, [inout_record(item) for item in items])
+    print(f"입출차 {start:,}~ {len(items):,}행 · {time.monotonic() - began:.0f}초", flush=True)
+    return []
+
+
+def assemble_page(pages, chunks, saved, page, rows, total):
+    """한 페이지 구간을 덮는 조각이 다 모였으면 페이지 파일로 합치고 조각을 지운다."""
+    start, end = (page - 1) * rows, min(page * rows, total)
+    parts = chunk_tiling(saved, start, end)
+    if parts is None:
+        return
     records = []
-    for item in items:
-        match = DESCRIPTION.search(item.get("DESCRIPTION") or "")
-        ingate, intime, outgate, outtime = match.groups() if match else ("", item.get("ISSUED_DATE") or "", "", "")
-        records.append({"local_id": item.get("LOCAL_ID"), "entry_gate": ingate.strip(), "entry_at": intime.strip(),
-                        "exit_gate": outgate.strip(), "exit_at": outtime.strip()})
-    write_csv(target, INOUT_COLUMNS, records)
-    print(f"입출차 {page}/{count}페이지 · {len(records)}행", flush=True)
+    for offset, size in parts:
+        with (chunks / f"{offset:07}+{size}.csv").open(encoding="utf-8-sig", newline="") as stream:
+            records.extend(csv.DictReader(stream))
+    write_csv(pages / f"p{page:04}.csv", INOUT_COLUMNS, records)
+    for part in chunks.glob("*+*.csv"):
+        if start <= int(part.stem.split("+")[0]) < end:
+            part.unlink()
+    print(f"입출차 {page}페이지 완성 · {len(records):,}행", flush=True)
 
 
 def split_inout(total, pages=INOUT_PAGES, destination=RAW / "parking_2025_full"):

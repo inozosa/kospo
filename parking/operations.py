@@ -109,6 +109,40 @@ def transfer_arrivals(arrivals, projected, capacities, target_percent, share=1.0
     return assigned, moved
 
 
+# ----- 안내한 차량의 출차 -----
+# 다른 출입구로 안내한 차량은 받은 출입구에 주차했다가 그곳으로 나간다. 나가는 시점은 원래 출입구 차량
+# (예: 같은 공연 관람객)과 같은 속도를 따른다고 본다. 15분 집계라 차량별 기록 대신 출입구별 출차 비율을 쓴다.
+def leave_rates(start, arrivals, departures):
+    """rates[i, t]: 조치 없음일 때 출입구 i에 있던 차량(그 구간 입차 포함) 중 t 구간에 나가는 비율."""
+    present = start[:, None] + np.cumsum(arrivals - departures, axis=1) + departures
+    return np.where(present > 0, np.minimum(1, departures / np.maximum(present, 1)), 0.0)
+
+
+def staying(rates):
+    """stay[i, s, t]: 출입구 i 차량 중 s 구간에 들어와 t 구간이 끝날 때까지 남아 있는 비율 (t >= s)."""
+    gates, slots = rates.shape
+    stay = np.zeros((gates, slots, slots))
+    for s in range(slots):
+        stay[:, s, s:] = np.cumprod(1 - rates[:, s:], axis=1)
+    return stay
+
+
+def moved_departures(departures, rates, moves, gates):
+    """안내 결과를 반영한 출입구별 출차: 안내한 차량의 출차를 원래 출입구에서 받은 출입구로 옮긴다."""
+    stock = np.zeros((len(gates), len(gates)))
+    by_slot = defaultdict(list)
+    for move in moves:
+        by_slot[move["slot"]].append(move)
+    result = departures.astype(float).copy()
+    for t in range(departures.shape[1]):
+        for move in by_slot[t]:
+            stock[gates.index(move["from"]), gates.index(move["to"])] += move["vehicles"]
+        leaving = stock * rates[:, t][:, None]
+        stock -= leaving
+        result[:, t] += leaving.sum(axis=0) - leaving.sum(axis=1)
+    return np.maximum(result, 0)
+
+
 # ----- 최적화 -----
 def optimize_reroute(gates, start, arrivals, departures, capacity, target_percent, share, entry_limit=None, venue_gate=None):
     """차량 분산 선형계획 (GLOP).
@@ -119,20 +153,22 @@ def optimize_reroute(gates, start, arrivals, departures, capacity, target_percen
 
     slots = arrivals.shape[1]
     target = target_percent / 100
+    # 안내 대수를 정수로 내린 뒤에도 기준(이상이면 혼잡) 아래에 머물도록 0.5%p 낮춰 맞춘다.
+    aim = target - 0.005
     pairs = [(i, j) for i in range(len(gates)) for j in range(len(gates)) if i != j and capacity[j] > 0]
     solver = pywraplp.Solver.CreateSolver("GLOP")
     move = {(i, j, t): solver.NumVar(0, solver.infinity(), "") for i, j in pairs for t in range(slots)}
     peak = solver.NumVar(0, solver.infinity(), "peak")
     peak_over = solver.NumVar(0, solver.infinity(), "peak_over")
-    solver.Add(peak_over >= peak - target)
+    solver.Add(peak_over >= peak - aim)
     excess = []
     highs = [solver.NumVar(0, solver.infinity(), "") for _ in range(slots)]
     lows = [solver.NumVar(0, solver.infinity(), "") for _ in range(slots)]
     baseline = start[:, None] + np.cumsum(arrivals - departures, axis=1)
     if not pairs or not any((baseline[i] > target * capacity[i]).any() for i in range(len(gates))):
         return arrivals.copy(), [], None
+    stay = staying(leave_rates(start, arrivals, departures))
     for i in range(len(gates)):
-        level = start[i]
         for t in range(slots):
             outgoing = [move[i, j, t] for a, j in pairs if a == i]
             incoming = [move[a, i, t] for a, j in pairs if j == i]
@@ -142,10 +178,12 @@ def optimize_reroute(gates, start, arrivals, departures, capacity, target_percen
                 solver.Add(sum(incoming) == 0)
             if entry_limit is not None and entry_limit[i] and incoming:
                 solver.Add(arrivals[i, t] - sum(outgoing) + sum(incoming) <= max(entry_limit[i], arrivals[i, t]))
-            level = level + arrivals[i, t] - departures[i, t] - sum(outgoing) + sum(incoming)
+            # 지금까지 안내한 차량 중 t 구간 끝에 남아 있는 대수만큼 원래 출입구는 줄고 받은 출입구는 는다.
+            level = baseline[i, t] + sum(move[a, b, s] * stay[a, s, t] * (1 if b == i else -1)
+                                         for a, b in pairs if i in (a, b) for s in range(t + 1))
             if capacity[i] > 0:
                 over = solver.NumVar(0, solver.infinity(), "")
-                solver.Add(over * capacity[i] >= level - target * capacity[i])
+                solver.Add(over * capacity[i] >= level - aim * capacity[i])
                 solver.Add(level <= peak * capacity[i])
                 solver.Add(level <= max(capacity[i], baseline[i, t]))
                 solver.Add(highs[t] * capacity[i] >= level)
@@ -240,8 +278,13 @@ def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
         else:
             level = start.astype(float).copy()
             original = start[:, None] + np.cumsum(arrivals - departures, axis=1)
+            rates = leave_rates(start, arrivals, departures)
+            stock = np.zeros((len(gates), len(gates)))  # stock[i, j]: i로 오던 차량 중 j로 안내해 남아 있는 대수
             for t in range(slots):
-                projected = {g: int(level[i] + arrivals[i, t] - departures[i, t]) for i, g in enumerate(gates)}
+                leaving = stock * rates[:, t][:, None]
+                stock -= leaving
+                outflow = departures[:, t] + leaving.sum(axis=0) - leaving.sum(axis=1)
+                projected = {g: int(level[i] + arrivals[i, t] - outflow[i]) for i, g in enumerate(gates)}
                 incoming = {g: int(arrivals[i, t]) for i, g in enumerate(gates)}
                 result, moved = transfer_arrivals(incoming, projected, dict(zip(gates, effective)),
                                                   plan.target_percent, plan.divert_share / 100,
@@ -249,9 +292,14 @@ def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
                                                   {g for i, g in enumerate(gates) if original[i, t] >= effective[i] * plan.target_percent / 100})
                 for i, g in enumerate(gates):
                     assigned[i, t] = result[g]
+                for item in moved:
+                    stock[gates.index(item["from"]), gates.index(item["to"])] += item["vehicles"]
                 moves.extend({**item, "slot": t} for item in moved)
-                level = level + assigned[:, t] - departures[:, t]
+                level = level + assigned[:, t] - outflow
 
+    # 안내한 차량은 받은 출입구에서 나가므로 출차 흐름과 출차 처리 업무도 그쪽으로 옮긴다.
+    outflows = moved_departures(departures, leave_rates(start, arrivals, departures), moves, gates) if moves else departures
+    exit_flow = np.maximum(exit_flow + outflows - departures, 0)
     surge = np.zeros_like(arrivals)
     if plan.surge_out and plan.surge_gate in gates:
         surge[gates.index(plan.surge_gate), 0] = plan.surge_out
@@ -277,7 +325,7 @@ def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
     queued = np.zeros(len(gates))
     backlog_series, level_series = [], []
     for t in range(slots):
-        demand = np.minimum(level + assigned[:, t], departures[:, t] + queued + surge[:, t])
+        demand = np.minimum(level + assigned[:, t], outflows[:, t] + queued + surge[:, t])
         limit = np.full(len(gates), np.inf)
         for i, g in enumerate(gates):
             lanes = settings[g].exit_lanes + (settings[g].extra_exit_lanes if kind != "none" else 0)

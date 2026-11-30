@@ -42,7 +42,15 @@ const METHODS = { recommended: '평가 결과로 선택', ai: 'AI 모델', previ
 const number = value => value == null || Number.isNaN(value) ? '—' : new Intl.NumberFormat('ko-KR').format(value)
 const time = value => value?.slice(11, 16) || '—'
 const dateAndTime = value => value ? `${value.slice(5, 10).replace('-', '/')} ${time(value)}` : '—'
-const isoDay = () => STATIC ? STATIC_NOW.slice(0, 10) : new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date())
+const realDay = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date())
+// 배포판의 '오늘'은 접속한 날이다. 미리 계산한 범위(발행일부터)를 벗어나면 가장 가까운 끝 날짜를 쓴다.
+const STATIC_ISSUED = STATIC_NOW.slice(0, 10)
+const STATIC_LAST = STATIC_DATES.filter(day => day >= STATIC_ISSUED).at(-1) || STATIC_ISSUED
+const staticToday = () => {
+  const day = realDay()
+  return day < STATIC_ISSUED ? STATIC_ISSUED : day > STATIC_LAST ? STATIC_LAST : day
+}
+const isoDay = () => STATIC ? staticToday() : realDay()
 const addDay = (date, offset) => {
   const result = new Date(date + 'T00:00:00Z')
   result.setUTCDate(result.getUTCDate() + offset)
@@ -60,7 +68,7 @@ const slotAt = timestamp => {
   const [hour, minute] = time(timestamp).split(':').map(Number)
   return hour * 4 + Math.floor(minute / 15)
 }
-const seoulStamp = () => STATIC ? STATIC_NOW : new Intl.DateTimeFormat('sv-SE', {
+const seoulStamp = () => STATIC && staticToday() !== realDay() ? `${staticToday()}T00:00:00+09:00` : new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
 }).format(new Date()).replace(' ', 'T') + ':00+09:00'
 const workDate = day => `${Number(day.slice(5, 7))}월 ${Number(day.slice(8))}일 (${weekdayName(day)})`
@@ -92,7 +100,8 @@ async function staticRequest(url, signal) {
     if (part) staticBundles.set(file, pending)
   }
   const data = await pending
-  const value = part ? data?.[part] : data
+  // 상태 응답의 '오늘'은 생성일이므로 접속한 날로 바꾼다.
+  const value = part ? data?.[part] : url.startsWith('/api/status') && data ? { ...data, today: staticToday() } : data
   if (value == null) throw new Error(STATIC_MISSING)
   return value
 }
@@ -372,7 +381,7 @@ function Overview({ status, day, navigate }) {
   const thresholds = status.thresholds
   const forecast = useRequest('/api/forecast?' + params({ day, interval: '60', revision: status.data_revision }))
   const isToday = day === status.today
-  const live = useLive(isToday)
+  const live = useLive(isToday && !STATIC)
   const data = forecast.data
   const after = isToday ? seoulStamp() : null
   const gates = data?.by_gate.filter(row => status.main_gates.includes(row.gate)) ?? []
@@ -395,7 +404,7 @@ function Overview({ status, day, navigate }) {
           <p>{focus.action}</p>
           <button className="primary focus-action" onClick={() => navigate('operations')}>자동 배치안 보기 <ArrowRight size={17} /></button>
         </section>
-        {isToday ? <Card title="현재 주차 현황" extra="live-brief"
+        {isToday && !STATIC ? <Card title="현재 주차 현황" extra="live-brief"
           action={<Radio size={20} className="live-icon" aria-hidden="true" />}>
           <div className="live-body">
             <div className="live-number">{live?.available ? <>{number(live.total)}<small>대</small></> : '—'}</div>
@@ -422,7 +431,7 @@ function Overview({ status, day, navigate }) {
           <EventSchedule events={data.events} after={after} />
         </Card>
       </div>
-      {isToday && <Disclosure title="앞으로 2시간의 주차대수 상세" lazy><ShortTerm live={live} thresholds={thresholds} /></Disclosure>}
+      {isToday && !STATIC && <Disclosure title="앞으로 2시간의 주차대수 상세" lazy><ShortTerm live={live} thresholds={thresholds} /></Disclosure>}
     </>}
     {forecast.loading && !data && <p className="empty" role="status">예측을 불러오는 중…</p>}
   </>
@@ -1432,8 +1441,8 @@ function App() {
             ? <DateField label="작업 기준일" value={settings.date} set={date => change({ date })} />
             : <><CalendarDays size={17} aria-hidden="true" /><span>{view === 'forecast' ? workDate(settings.date) : status.data?.today || settings.date}</span></>}</div>
         </header>
-        {STATIC && <Notice>배포판 · {STATIC_NOW.slice(0, 10)} {time(STATIC_NOW)} 기준으로 2025년 실제 입출차 기록과 공연·날씨 자료에서 미리 계산한 결과입니다.
-          조건을 바꾼 재계산, 자료 등록, 실시간 갱신은 <a className="source-link" href="https://github.com/inozosa/kospo#실행" target="_blank" rel="noreferrer">로컬 실행판</a>에서 이용할 수 있습니다.</Notice>}
+        {STATIC && <Notice>배포판 · 예측은 2025년 실제 입출차 기록과 공연·날씨 자료로 {workDate(STATIC_ISSUED)} {time(STATIC_NOW)}에 발행해 {workDate(STATIC_LAST)}까지 미리 계산한 값입니다.
+          실시간 주차 합계, 조건을 바꾼 재계산, 자료 등록은 <a className="source-link" href="https://github.com/inozosa/kospo#실행" target="_blank" rel="noreferrer">로컬 실행판</a>에서 이용할 수 있습니다.</Notice>}
         {status.error && <Notice danger>{status.error}</Notice>}
         {status.loading && <p className="empty" role="status">운영 데이터를 불러오는 중…</p>}
         {status.data && <>

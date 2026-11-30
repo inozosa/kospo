@@ -21,7 +21,8 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 SHOWCASE = ("2025-11-22",)  # 기획서 사례일
-DAYS_AHEAD = 14
+# 배포판은 접속한 날을 "오늘"로 보여준다. 심사 기간을 덮도록 생성일부터 이만큼의 날짜를 미리 계산한다.
+DAYS_AHEAD = 75
 IGNORED = {"revision", "reload"}
 BUNDLES = {"/api/explain": ("slot",), "/api/backtest": ("gate", "target", "horizon")}
 TARGETS = ("entries", "exits", "remaining")
@@ -87,7 +88,12 @@ def main():
     engine = args.engine or max((ROOT / "data" / "processed").glob("engine-*.pkl"), key=lambda path: path.stat().st_mtime)
     os.environ["PARKING_ENGINE_FILE"] = str(engine)
     from fastapi.testclient import TestClient
-    from parking.api import app
+    import parking.api as api
+
+    # 생성하는 동안 발행 시각이 바뀌지 않도록 서버의 현재 시각을 한 시점으로 고정한다.
+    now = datetime.now(ZoneInfo("Asia/Seoul")).replace(second=0, microsecond=0)
+    api.current_time = lambda: now
+    app = api.app
 
     out = args.out
     if out.exists():
@@ -100,37 +106,33 @@ def main():
         gates, main_gates = status["gates"], status["main_gates"]
         all_dates = [(today + timedelta(days=offset)).isoformat() for offset in range(DAYS_AHEAD)] + list(SHOWCASE)
         detail_dates = [today.isoformat(), *SHOWCASE]
-        now = datetime.now(ZoneInfo("Asia/Seoul")).replace(second=0, microsecond=0)
 
         for path in ("/api/staff-data/revision", "/api/staff-data", "/api/evaluation", "/api/factors", "/api/evidence",
                      "/api/parking-benchmark"):
             snap.get(path)
         for target in TARGETS:
             snap.get("/api/importance", target=target)
-        snap.get("/api/outlook", start=today.isoformat(), days=14)
-        for _ in range(30):  # 시작 직후 받은 공식 실시간 합계
-            live = client.get("/api/live").json()
-            if live.get("available"):
-                break
-            time.sleep(1)
-        snap.get("/api/live")
         print("공통", snap.count, flush=True)
 
         for day in all_dates:
+            detail = day in detail_dates
+            if day not in SHOWCASE:
+                snap.get("/api/outlook", start=day, days=14)  # 접속한 날의 '다가오는 7일'·'14일 비교'
             snap.get("/api/forecast", day=day, interval=60)
             for days in (1, 2, 7):
                 snap.get("/api/forecast", day=day, days=days, interval=30, gate="all", method="recommended")
             snap.get("/api/recommendation", day=day)
             snap.get("/api/egress", day=day)
-            for gate in ("all", *gates):
+            for gate in ("all", *(gates if detail else main_gates)):
                 snap.get("/api/departure", day=day, gate=gate)
-            explain_gates = gates if day in detail_dates else main_gates
-            explain_targets = TARGETS if day in detail_dates else ("remaining",)
+            # 요인 분석: 사례일은 모든 출입구·지표, 나머지 날은 화면 기본값(첫 주요 출입구·잔류 차량)
+            explain_gates = gates if detail else main_gates[:1]
+            explain_targets = TARGETS if detail else ("remaining",)
             for gate in explain_gates:
                 for target in explain_targets:
                     for slot in range(96):
                         snap.get("/api/explain", day=day, gate=gate, slot=slot, target=target)
-            if day in detail_dates:
+            if detail:
                 for interval in (15, 30, 60):
                     for gate in ("all", *gates):
                         for method in METHODS:

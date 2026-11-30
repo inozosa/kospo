@@ -581,8 +581,11 @@ class Engine:
         }
 
     def __getstate__(self):
+        # context(공연·날씨 자료와 그 폴더 경로)는 불러올 때마다 새로 넣는다. 저장하면 운영체제별 경로 객체가 남아
+        # 다른 운영체제(예: 리눅스 서버)에서 열 수 없다.
         state = self.__dict__.copy()
         state["_cache"] = {}
+        state["context"] = None
         return state
 
 

@@ -22,7 +22,7 @@ from .data import (DEFAULT_YEAR, MAIN_GATES, PROCESSED, RAW, ROOT, TARGETS, cong
                    history_cache_key, kst, load_history)
 from .evidence import evidence
 from .egress import ExitSettings, compare_exit_guidance
-from .model import GROUPS, HORIZONS, MODEL_NAMES, TARGET_NAMES, Context, load_engine
+from .model import GROUPS, HORIZONS, MODEL_NAMES, PLAN, TARGET_NAMES, Context, load_engine, load_engine_file
 from .nowcast import short_term
 from .operations import Plan, lane_defaults, recommend, simulate
 from .sources import SEOUL, live_count, setting
@@ -37,14 +37,14 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app):
-    if setting("PARKING_EXERCISE_DIR"):
-        raise ValueError("연습 데이터 설정을 제거하고 실제 입출차 자료의 경로를 지정하세요.")
     raw = Path(setting("PARKING_CSV") or default_parking_path())
     year = int(setting("PARKING_YEAR") or DEFAULT_YEAR)
     data_root = Path(setting("PARKING_CONTEXT_DIR") or RAW)
     cache_dir = PROCESSED
     staff = StaffData(Path(setting("PARKING_STAFF_DATA_DIR") or data_root / "staff_updates"))
-    if not raw.exists() and (setting("PARKING_CSV") or not staff.paths):
+    # 배포 서버는 미리 학습한 엔진 파일을 쓴다. 담당자가 입출차 기록을 추가한 뒤에는 원본으로 다시 학습한다.
+    engine_file = setting("PARKING_ENGINE_FILE") if not staff.paths else None
+    if not engine_file and not raw.exists() and (setting("PARKING_CSV") or not staff.paths):
         raise FileNotFoundError(f"실제 입출차 원본이 필요합니다: {raw}")
     app.state.staff = staff
     app.state.staff_lock = asyncio.Lock()
@@ -53,11 +53,15 @@ async def lifespan(app):
     app.state.history_year = year
     app.state.cache_dir = cache_dir
     context = Context(data_root)
-    history = load_history(raw, year, cache_dir=cache_dir, additions=staff.paths)
-    if setting("PARKING_REQUIRE_FULL_YEAR") == "1" and not history.counts.get("full_year"):
-        raise ValueError(f"{year}년 전체 날짜가 확인된 입출차 원본이 필요합니다.")
-    source = history_cache_key(raw, year, staff.paths)
-    engine = load_engine(history, source, context, cache_dir=cache_dir, log=log.info)
+    if engine_file:
+        engine = load_engine_file(Path(engine_file), context)
+        source = f"engine:{Path(engine_file).name}"
+    else:
+        history = load_history(raw, year, cache_dir=cache_dir, additions=staff.paths)
+        if setting("PARKING_REQUIRE_FULL_YEAR") == "1" and not history.counts.get("full_year"):
+            raise ValueError(f"{year}년 전체 날짜가 확인된 입출차 원본이 필요합니다.")
+        source = history_cache_key(raw, year, staff.paths)
+        engine = load_engine(history, source, context, cache_dir=cache_dir, log=log.info)
     app.state.engine = with_staff_events(engine, staff.state["events"])
     app.state.store = ParkingStore(setting("PARKING_DATABASE_URL"))
     app.state.store.initialize(engine.history, source)
@@ -419,12 +423,13 @@ def evaluation():
     return {"days": [day.isoformat() for day in engine.validation_days],
             "training_days": engine.evaluation_train_days, "refit_days": engine.final_train_days,
             "train_range": [engine.train_days[0].isoformat(), engine.train_days[-1].isoformat()],
-            "models": [{"key": key, "name": name} for key, name in MODEL_NAMES.items() if key != "sarimax"],
+            "models": [{"key": key, "name": name} for key, name in MODEL_NAMES.items() if key not in ("sarimax", PLAN)],
             "scores": engine.validation, "horizons": {str(h): engine.validation_by_horizon[h] for h in HORIZONS},
             "total_hourly": engine.total_hourly, "selected": engine.selected, "recommended": engine.recommended,
             "recommended_by_horizon": {str(h): methods for h, methods in engine.recommended_by_horizon.items()},
             "sarimax": engine.sarimax, "cumulative": engine.cumulative, "congestion": engine.congestion_accuracy,
-            "capacity": engine.capacity, "thresholds": {"busy": BUSY}}
+            "capacity": engine.capacity, "thresholds": {"busy": BUSY},
+            "plan_validation": {str(h): scores for h, scores in getattr(engine, "plan_validation", {}).items()}}
 
 
 @app.get("/api/backtest")
@@ -532,7 +537,7 @@ def exit_offset(engine):
 @app.get("/api/factors")
 def factors():
     if app.state.factors is None:
-        raise HTTPException(409, "시연용 데이터에서는 요인 비교를 제공하지 않습니다.")
+        raise HTTPException(409, "요인 비교에 쓸 입출차 기록이 없습니다.")
     return app.state.factors
 
 
@@ -623,7 +628,8 @@ def plan_frame(engine, day, slot, slots, names):
     previous_slot = start - pd.Timedelta(minutes=15)
     first = previous_slot.date()
     last = (end - pd.Timedelta(minutes=15)).date()
-    frame = engine.forecast(first, (last - first).days + 1, issued_at(day))
+    # 운영안 계산은 배치용 상위 분위 예측을 쓴다 (공연일 피크 과소 예측으로 인원이 모자라지 않도록).
+    frame = engine.forecast(first, (last - first).days + 1, issued_at(day), method=PLAN)
     subset = frame[frame["gate"].isin(names)]
     starting = subset[subset.index == previous_slot].set_index("gate")["remaining"].astype(int).to_dict()
     for name in names:
@@ -670,7 +676,7 @@ def recommendation(day: date | None = None, staff: int | None = Query(None, ge=3
     if not names:
         raise HTTPException(409, "주요 출입구 이력이 없습니다.")
     issued = issued_at(day)
-    frame = engine.forecast(day, 1, issued)
+    frame = engine.forecast(day, 1, issued, method=PLAN)
     frame = frame[frame["gate"].isin(names)]
     events = engine.context.events.day_events(day, day, issued)
     earliest = issued if day == today() else kst(day)
@@ -739,7 +745,7 @@ def departure(day: date, slot: int | None = Query(None, ge=0, le=95), gate: str 
             slot = 84
     start = kst(day) + pd.Timedelta(minutes=15 * slot)
     end = start + pd.Timedelta(hours=4)
-    frame = choose_rows(engine.forecast(day, 2, issued_at(day)), gate)
+    frame = choose_rows(engine.forecast(day, 2, issued_at(day), method=PLAN), gate)
     window = frame[(frame.index >= start) & (frame.index < end)]
     first = int(window.iloc[0]["remaining"])
     within_threshold = window["remaining"] <= first * .1
@@ -793,7 +799,7 @@ def egress_plan(day, settings):
         raise HTTPException(409, "주요 출구 기록이 없습니다.")
     issued = issued_at(day)
     cutoff = issued if day == today() else kst(day)
-    forecast = engine.forecast(day, 2, issued)
+    forecast = engine.forecast(day, 2, issued, method=PLAN)
     forecast = forecast[forecast["gate"].isin(names)]
     events = engine.context.events.day_events(day, day, issued)
     hour = pd.Timedelta(hours=1)

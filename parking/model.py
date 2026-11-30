@@ -4,6 +4,8 @@
   예측했을 때의 오차를 잰다. 예측 시점 이후의 실측은 입력에 들어가지 않는다.
 * 비교: 전일 기준, 전주 기준, XGBoost, LightGBM, SARIMAX(시간별 전체 합계).
 * 서비스: 평가 후 전체 날짜로 다시 학습한다. 데이터 이후 날짜는 1년 전 같은 요일 패턴을 기준 패턴으로 쓴다.
+* 계획용 예측: 인력·차량 배치와 출차 관리는 수요의 상위 분위(PLAN_QUANTILE) 예측으로 계산한다.
+  평균적인 값을 맞추는 예측은 공연일 피크를 낮게 잡아 배치 인원이 모자라기 쉽기 때문이다.
 """
 import hashlib
 import pickle
@@ -21,7 +23,7 @@ from .events import EventBook
 from .weather import ARCHIVE, FEATURES as WEATHER_FEATURES, WeatherBook
 
 MODEL_NAMES = {"xgb": "XGBoost", "lgb": "LightGBM", "previous_day": "전일 기준",
-               "previous_week": "전주 기준", "sarimax": "SARIMAX"}
+               "previous_week": "전주 기준", "sarimax": "SARIMAX", "plan": "LightGBM 상위 분위 (배치용)"}
 TARGET_NAMES = {"entries": "입차", "exits": "출차", "remaining": "잔류 차량"}
 HORIZONS = (1, 7)
 GROUPS = {
@@ -39,17 +41,22 @@ GROUPS = {
     **{f"lag_day_{target}": "최근 주차 패턴 (전일)" for target in TARGETS},
     **{f"lag_week_{target}": "지난주 같은 요일 패턴" for target in TARGETS},
 }
-FEATURES = ["slot", "dow", "weekend", "holiday", "day_off", "next_off", "year_sin", "year_cos", "gate_id",
+# 계절 좌표(year_sin, year_cos)는 넣지 않는다. 1년치 자료에서는 계절이 아니라 2025년의 날짜별 사건을 외우게 되어
+# 월별 롤링 검증에서 처음 보는 달(예: 1~5월로 학습한 뒤 6월)의 잔류 차량을 크게 과대 예측했다.
+FEATURES = ["slot", "dow", "weekend", "holiday", "day_off", "next_off", "gate_id",
             "event_audience", "event_day_audience", "event_gate_audience", "event_count",
             "event_in_hours", "event_ended_hours", "lead_days", "carry_remaining",
             "month", "day_of_month", "capacity", "last_15m_remaining", "last_hour_remaining",
             "last_hour_entries", "last_hour_exits", "recent_remaining_change", *WEATHER_FEATURES,
             *[f"lag_day_{target}" for target in TARGETS], *[f"lag_week_{target}" for target in TARGETS]]
-ENGINE_VERSION = 14
+ENGINE_VERSION = 15
 # 트리 모델의 학습 대상: "none"은 값 자체, 나머지는 기준 패턴 대비 변화량(잔차)을 학습한다.
 RESIDUAL = "lag_day"
 # True면 1일 전·7일 전 발행 조건별로 모델을 따로 학습한다.
 SPLIT_HORIZON = False
+# 인력·차량 배치용 예측의 분위. 0.8이면 실제 수요가 예측 이하일 확률이 80%가 되도록 학습한다.
+PLAN_QUANTILE = 0.8
+PLAN = "plan"
 
 
 def metrics(actual, estimate):
@@ -162,16 +169,28 @@ class Engine:
                 self.recommended_by_horizon.setdefault(horizon, {})[target] = min(ranked, key=lambda key: ranked[key]["mae"])
                 self.selected_by_horizon.setdefault(horizon, {})[target] = min(("xgb", "lgb"), key=lambda key: ranked[key]["mae"])
 
+        # 배치용 상위 분위 예측: 같은 평가 기간에서 실제값이 예측 이하인 비율(포함률)과 오차를 남긴다.
+        self.plan_validation = {horizon: {} for horizon in HORIZONS}
+        for target in TARGETS:
+            log(f"평가 학습 {TARGET_NAMES[target]} · {MODEL_NAMES[PLAN]}")
+            fitted = self._fit(PLAN, train_x, train_y[target], target)
+            for horizon in HORIZONS:
+                x, y, _ = holdout[horizon]
+                estimate = self._predict(fitted, x, target, horizon)
+                predictions[horizon][PLAN, target] = estimate
+                self.plan_validation[horizon][target] = {
+                    **metrics(y[target], estimate), "coverage": round(float((y[target].to_numpy() <= estimate).mean()), 3)}
+
         x, y, meta = holdout[1]
         self.holdout = pd.DataFrame({"time": meta["time"].to_numpy(), "gate": meta["gate"].to_numpy()})
         for target in TARGETS:
             self.holdout[target] = y[target].astype(int).to_numpy()
-            for method in ("previous_day", "previous_week", "xgb", "lgb"):
+            for method in ("previous_day", "previous_week", "xgb", "lgb", PLAN):
                 self.holdout[f"{method}_{target}"] = np.round(predictions[1][method, target]).astype(int)
         self.holdout_7 = pd.DataFrame({"time": holdout[7][2]["time"].to_numpy(), "gate": holdout[7][2]["gate"].to_numpy()})
         for target in TARGETS:
             self.holdout_7[target] = holdout[7][1][target].astype(int).to_numpy()
-            for method in ("previous_day", "previous_week", "xgb", "lgb"):
+            for method in ("previous_day", "previous_week", "xgb", "lgb", PLAN):
                 self.holdout_7[f"{method}_{target}"] = np.round(predictions[7][method, target]).astype(int)
         self.total_hourly = self._total_hourly()
         self.congestion_accuracy = self._congestion_accuracy()
@@ -183,10 +202,12 @@ class Engine:
         log("전체 날짜로 최종 학습")
         self.capacity = self._capacity(frame)
         full_x, full_y = self._dataset(self.days, self.day_set, HORIZONS)
+        self.plan_models = {}
         for target in TARGETS:
             methods = {h: self.selected_by_horizon[h][target] for h in HORIZONS}
             fitted = {method: self._fit(method, full_x, full_y[target], target) for method in set(methods.values())}
             self.models[target] = {h: fitted[method][h] for h, method in methods.items()}
+            self.plan_models[target] = self._fit(PLAN, full_x, full_y[target], target)
 
     def _fit(self, method, x, y, target):
         """발행 조건별(또는 공통) 모델. 반환값은 {발행 간격: 모델}."""
@@ -197,7 +218,7 @@ class Engine:
                 fitted[horizon] = next(iter(fitted.values()))
                 continue
             part_x, part_y = x.loc[rows], y.loc[rows]
-            model = self._candidates()[method]
+            model = self._planner() if method == PLAN else self._candidates()[method]
             fitted[horizon] = model.fit(part_x[self.features], part_y - self.anchor(part_x, target))
         return fitted
 
@@ -317,12 +338,20 @@ class Engine:
 
     @staticmethod
     def _candidates():
+        # 평가 지표(MAE)와 같은 절대오차로 학습한다. 제곱오차보다 월별 롤링 검증 오차가 작았다.
         return {
             "xgb": xgb.XGBRegressor(n_estimators=360, max_depth=7, learning_rate=0.06, subsample=0.85,
-                                    colsample_bytree=0.85, tree_method="hist", n_jobs=8, random_state=7),
+                                    colsample_bytree=0.85, tree_method="hist", n_jobs=8, random_state=7,
+                                    objective="reg:absoluteerror"),
             "lgb": LGBMRegressor(n_estimators=360, num_leaves=63, learning_rate=0.06, subsample=0.85, subsample_freq=1,
-                                 colsample_bytree=0.85, n_jobs=8, verbosity=-1, random_state=7),
+                                 colsample_bytree=0.85, n_jobs=8, verbosity=-1, random_state=7, objective="l1"),
         }
+
+    @staticmethod
+    def _planner():
+        return LGBMRegressor(n_estimators=360, num_leaves=63, learning_rate=0.06, subsample=0.85, subsample_freq=1,
+                             colsample_bytree=0.85, n_jobs=8, verbosity=-1, random_state=7,
+                             objective="quantile", alpha=PLAN_QUANTILE)
 
     # ----- 평가 보조 -----
     def _total_hourly(self):
@@ -512,6 +541,10 @@ class Engine:
             for method, prefix in (("previous_day", "lag_day"), ("previous_week", "lag_week")):
                 baselines[method] = pd.DataFrame({target: features[f"{prefix}_{target}"].to_numpy() for target in TARGETS},
                                                  index=x.index)
+            # 배치용 상위 분위 예측도 같은 형식으로 둔다: forecast(method=PLAN)
+            baselines[PLAN] = pd.DataFrame(
+                {target: self._predict(self.plan_models[target], x, target, info["lead"]).round().astype(int)
+                 for target in TARGETS}, index=x.index)
             if len(self._cache) > 256:
                 self._cache.clear()
             result = predictions, x, baselines, info
@@ -519,6 +552,7 @@ class Engine:
         return result
 
     def forecast(self, day, days=1, issued=None, method="recommended"):
+        """method: recommended(평가로 고른 방식) · ai · previous_day · previous_week · plan(배치용 상위 분위)."""
         cutoff = issued or kst(day)
         results = []
         for offset in range(days):
@@ -585,6 +619,18 @@ class Engine:
 def engine_cache_key(history_key, context):
     text = f"{ENGINE_VERSION}|{history_key}|{context.fingerprint()}"
     return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def load_engine_file(path, context):
+    """배포용: 미리 학습한 엔진 파일을 그대로 쓴다.
+
+    캐시 키에는 원본 파일의 수정 시각이 들어가므로, 컨테이너로 옮기면 키가 바뀌어 처음부터 다시 학습하게 된다."""
+    with open(path, "rb") as stream:
+        engine = pickle.load(stream)
+    if not hasattr(engine, "plan_models"):
+        raise ValueError(f"배치용 예측이 없는 이전 버전 엔진입니다. 다시 학습하세요: {path}")
+    engine.context = context
+    return engine
 
 
 def load_engine(history, history_key, context, cache_dir=PROCESSED, log=print):

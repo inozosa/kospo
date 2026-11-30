@@ -26,3 +26,7 @@ desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+# 배포판 생성 결과
+deploy/site/
+deploy/site-build/

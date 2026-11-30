@@ -27,12 +27,21 @@ const SUBTITLES = {
   uploads: '새 공연 일정과 입출차 기록을 등록하면 예측에 반영됩니다.',
   data: '주차·공연·날씨 데이터의 출처와 범위를 확인하세요.',
 }
+// 배포판(정적): 실제 데이터로 미리 계산한 API 응답을 static-api/에서 읽는다. 재계산·등록은 로컬 실행판에서만 한다.
+const STATIC = import.meta.env.VITE_STATIC === '1'
+const STATIC_NOW = import.meta.env.VITE_STATIC_NOW || ''
+const listEnv = value => (value || '').split(',').filter(Boolean)
+const STATIC_DATES = listEnv(import.meta.env.VITE_STATIC_DATES)
+const STATIC_BACKTEST = listEnv(import.meta.env.VITE_STATIC_BACKTEST)
+const STATIC_REPORT_DATES = listEnv(import.meta.env.VITE_STATIC_REPORT_DATES)
+const STATIC_NOTICE = '배포판에서는 조건을 바꿔 다시 계산하거나 자료를 등록할 수 없습니다. 저장소 README의 실행 방법으로 로컬에서 이용하세요.'
+const STATIC_MISSING = '배포판에 이 조건의 결과가 들어 있지 않습니다. 다른 날짜나 조건을 선택하세요.'
 const LABEL = { entries: '입차', exits: '출차', remaining: '잔류 차량', percent: '점유율' }
 const METHODS = { recommended: '평가 결과로 선택', ai: 'AI 모델', previous_day: '전일 기준', previous_week: '전주 기준' }
 const number = value => value == null || Number.isNaN(value) ? '—' : new Intl.NumberFormat('ko-KR').format(value)
 const time = value => value?.slice(11, 16) || '—'
 const dateAndTime = value => value ? `${value.slice(5, 10).replace('-', '/')} ${time(value)}` : '—'
-const isoDay = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date())
+const isoDay = () => STATIC ? STATIC_NOW.slice(0, 10) : new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date())
 const addDay = (date, offset) => {
   const result = new Date(date + 'T00:00:00Z')
   result.setUTCDate(result.getUTCDate() + offset)
@@ -50,7 +59,7 @@ const slotAt = timestamp => {
   const [hour, minute] = time(timestamp).split(':').map(Number)
   return hour * 4 + Math.floor(minute / 15)
 }
-const seoulStamp = () => new Intl.DateTimeFormat('sv-SE', {
+const seoulStamp = () => STATIC ? STATIC_NOW : new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
 }).format(new Date()).replace(' ', 'T') + ':00+09:00'
 const workDate = day => `${Number(day.slice(5, 7))}월 ${Number(day.slice(8))}일 (${weekdayName(day)})`
@@ -59,7 +68,40 @@ const clockRange = (start, end) => end
   : `${time(start)} 이후`
 const peakWindow = (gate, key) => gate[key]?.find(window => window.start <= gate.peak_time
   && (!window.end || gate.peak_time < window.end))
+// 정적 응답 파일 이름: 요청 경로와 정렬한 조건(갱신용 revision·reload 제외)을 base64url로 바꾼다.
+// 조합이 많은 요청은 일부 조건을 한 파일에 묶는다 (deploy/build_static.py와 같은 규칙).
+const STATIC_BUNDLES = { '/api/explain': ['slot'], '/api/backtest': ['gate', 'target', 'horizon'] }
+const STATIC_IGNORED = ['revision', 'reload']
+const sortedPairs = entries => [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, value]) => `${key}=${value}`).join('&')
+const base64url = text => btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+function staticTarget(url) {
+  const parsed = new URL(url, location.origin)
+  const entries = [...parsed.searchParams].filter(([key]) => !STATIC_IGNORED.includes(key))
+  const split = STATIC_BUNDLES[parsed.pathname] ?? []
+  const main = entries.filter(([key]) => !split.includes(key))
+  const key = parsed.pathname + (main.length ? '?' + sortedPairs(main) : '')
+  return { file: `/static-api/${base64url(key)}`, part: split.length ? sortedPairs(entries.filter(([key]) => split.includes(key))) : null }
+}
+const staticBundles = new Map()
+async function staticRequest(url, signal) {
+  const { file, part } = staticTarget(url)
+  let pending = part ? staticBundles.get(file) : null
+  if (!pending) {
+    pending = fetch(file + '.json', part ? {} : { signal }).then(res => res.ok ? res.json() : null)
+    if (part) staticBundles.set(file, pending)
+  }
+  const data = await pending
+  const value = part ? data?.[part] : data
+  if (value == null) throw new Error(STATIC_MISSING)
+  return value
+}
+const apiHref = url => STATIC ? staticTarget(url).file + '.csv' : url
+
 async function request(url, signal, body, method = 'POST') {
+  if (STATIC) {
+    if (body) throw new Error(STATIC_NOTICE)
+    return staticRequest(url, signal)
+  }
   const res = await fetch(url, body
     ? { signal, method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
     : { signal })
@@ -105,6 +147,17 @@ function Disclosure({ title, children, lazy = false, extra = '' }) {
 
 function Input({ label, children }) {
   return <label className="input"><span>{label}</span>{children}</label>
+}
+
+// 배포판에서는 미리 계산한 날짜만 고를 수 있다.
+function DateField({ value, set, options = STATIC_DATES, label }) {
+  if (STATIC && options.length) {
+    return <select aria-label={label} value={options.includes(value) ? value : ''} onChange={event => set(event.target.value)}>
+      {!options.includes(value) && <option value="" disabled>{value}</option>}
+      {options.map(day => <option key={day} value={day}>{day} ({weekdayName(day)})</option>)}
+    </select>
+  }
+  return <input aria-label={label} type="date" value={value} onChange={event => event.target.value && set(event.target.value)} />
 }
 
 function GateSelect({ gates, value, set, all = true }) {
@@ -411,8 +464,8 @@ function useLive(enabled = true) {
       if (!controller.signal.aborted) setLive({ available: false })
     })
     refresh()
-    const timer = setInterval(refresh, 60_000)
-    return () => { controller.abort(); clearInterval(timer) }
+    const timer = STATIC ? null : setInterval(refresh, 60_000)
+    return () => { controller.abort(); if (timer) clearInterval(timer) }
   }, [enabled])
   return live
 }
@@ -485,7 +538,7 @@ function ForecastPanel({ status, settings, change, navigate }) {
     </Card>
     <Disclosure title="다른 날짜나 기간 조회" extra="small-disclosure">
     <div className="filters staff-filters">
-      <Input label="기준 날짜"><input type="date" value={settings.date} onChange={e => e.target.value && chooseDay(e.target.value, settings.days)} /></Input>
+      <Input label="기준 날짜"><DateField value={settings.date} set={value => chooseDay(value, settings.days)} /></Input>
       <Input label="조회 기간"><select value={settings.days} onChange={e => change({ days: Number(e.target.value) })}>
         <option value="1">하루</option><option value="2">이틀</option><option value="7">일주일</option></select></Input>
       <div className="quick" role="group" aria-label="날짜 바로가기">
@@ -674,7 +727,8 @@ function MethodTable({ rows }) {
       <td>{number(score.mae)}</td><td>{number(score.rmse)}</td><td>{number(score.r2)}</td></tr>)}</tbody></table></div>
 }
 
-function Backtest({ dates, status }) {
+function Backtest({ dates: allDates, status }) {
+  const dates = STATIC && STATIC_BACKTEST.length ? allDates.filter(value => STATIC_BACKTEST.includes(value)) : allDates
   const [day, setDay] = useState(dates.at(-1))
   const [gate, setGate] = useState('all')
   const [target, setTarget] = useState('remaining')
@@ -799,6 +853,7 @@ function Operations({ status, day, applied }) {
           <h2 id="dispatch-title">{basis?.kind === 'congestion' ? `${basis.gate} 혼잡 대응 배치`
             : basis?.kind === 'event' ? '공연 전후 안내 배치' : '차량이 많이 오가는 시간대 배치'}</h2>
           <div className="dispatch-when"><Clock3 size={18} aria-hidden="true" /> <strong>{clockRange(data.start, data.end)}</strong> · 가용 인력 {data.staff}명 기준</div>
+          <p>공연일 피크에 대비해 수요를 넉넉히 잡은 계획용 예측(실제 수요가 이 값 이하일 확률 80%)으로 계산했습니다.</p>
           {basis?.event && <p>{basis.event.venue} · {eventTiming(basis.event)}</p>}
           {basis?.kind === 'congestion' && <p>{basis.gate} 주차 차량이 가장 많은 시각 {time(basis.peak_at)}</p>}
           <button className="text-button" type="button" onClick={() => document.getElementById('exit-guidance')?.scrollIntoView({ block: 'start' })}>
@@ -1075,11 +1130,11 @@ function Reports({ status, day }) {
       <Input label="기간"><select value={kind} onChange={e => setKind(e.target.value)}>
         <option value="daily">일간</option><option value="weekly">주간</option><option value="month">31일</option>
         {mode === 'actual' && <option value="monthly">월간 (연간 월별)</option>}</select></Input>
-      {kind !== 'monthly' && <Input label="시작 날짜"><input type="date" value={start} onChange={e => e.target.value && setStart(e.target.value)} /></Input>}
+      {kind !== 'monthly' && <Input label="시작 날짜"><DateField value={start} set={setStart} options={mode === 'forecast' ? STATIC_DATES : STATIC_REPORT_DATES} /></Input>}
       <Input label="출입구"><GateSelect gates={status.gates} value={gate} set={setGate} /></Input>
     </div>
     <Card title={kind === 'monthly' ? '월간 주차 현황' : '일별 주차 현황'} detail={data ? `${mode === 'actual' ? '실제 입출차 기록' : '예상 입출차'} · ${data.available_days}일` : ''}
-      extra="staff-card" action={data && !state.loading && <a className="primary" href={query + '&download=true'}><ArrowDownToLine size={16} />CSV 저장</a>}>
+      extra="staff-card" action={data && !state.loading && <a className="primary" href={apiHref(query + '&download=true')} download><ArrowDownToLine size={16} />CSV 저장</a>}>
       {state.error && <Notice danger>{state.error}</Notice>}
       {state.loading && <p className="empty" role="status">보고서를 불러오는 중…</p>}
       {data && (data.period === 'monthly'
@@ -1182,7 +1237,7 @@ function DataStatus({ status }) {
   const throughput = status.gate_throughput?.exit || {}
   return <>
     <div className="stats">
-      <Stat icon={Database} label="입출차 기록 (수신)" value={history.year_rows ?? history.raw_rows} unit="행" detail={qualityBasis || (history.start ? `${history.start} ~ ${history.end}` : '시연 프로필')} />
+      <Stat icon={Database} label="입출차 기록 (수신)" value={history.year_rows ?? history.raw_rows} unit="행" detail={qualityBasis || (history.start ? `${history.start} ~ ${history.end}` : '—')} />
       <Stat icon={CalendarDays} label="학습 날짜" value={status.final_training_days} unit="일" tone="green" detail={history.full_year ? `${history.year}년 전체` : `연간 ${history.calendar_days}일 중 사용한 관측일`} />
       <Stat icon={GitFork} label="입출구 상이 차량" value={history.different_gates} unit="건" tone="violet" detail="입구와 출구가 다른 기록" />
       <Stat icon={Users} label="평가 기간" value={status.validation_dates.length} unit="일" tone="amber" detail={`${status.validation_dates[0]} ~ ${status.validation_dates.at(-1)}`} />
@@ -1256,6 +1311,7 @@ function StaffUpdates({ applied, openDate }) {
   }
   const sendHistory = async event => {
     event.preventDefault()
+    if (STATIC) { setUpload({ error: STATIC_NOTICE }); return }
     if (!file) return
     const form = event.currentTarget
     setUpload({ sending: true })
@@ -1320,12 +1376,13 @@ function App() {
   const [settings, setSettings] = useState(() => {
     const supplied = new URLSearchParams(location.search).get('date')
     const date = supplied && /^\d{4}-\d{2}-\d{2}$/.test(supplied) && !Number.isNaN(Date.parse(supplied))
-      && addDay(supplied, 0) === supplied ? supplied : isoDay()
+      && addDay(supplied, 0) === supplied && (!STATIC || STATIC_DATES.includes(supplied)) ? supplied : isoDay()
     return { date, days: 1, interval: '30', gate: 'all', method: 'recommended' }
   })
   const [revision, setRevision] = useState(0)
   const status = useRequest('/api/status?' + params({ revision }))
   useEffect(() => {
+    if (STATIC) return
     const controller = new AbortController()
     const start = () => request('/api/staff-data/revision', controller.signal).then(data => setRevision(data.revision)).catch(() => {})
     const timer = setInterval(start, 10_000)
@@ -1365,9 +1422,11 @@ function App() {
       <main>
         <header className="page-title"><div><h1>{view === 'overview' && status.data && settings.date !== status.data.today ? '선택일 운영' : TITLES[view]}</h1><p>{SUBTITLES[view]}</p></div>
           <div className="page-date">{dated
-            ? <input aria-label="작업 기준일" type="date" value={settings.date} onChange={e => e.target.value && change({ date: e.target.value })} />
+            ? <DateField label="작업 기준일" value={settings.date} set={date => change({ date })} />
             : <><CalendarDays size={17} aria-hidden="true" /><span>{view === 'forecast' ? workDate(settings.date) : status.data?.today || settings.date}</span></>}</div>
         </header>
+        {STATIC && <Notice>배포판 · {STATIC_NOW.slice(0, 10)} {time(STATIC_NOW)} 기준으로 2025년 실제 입출차 기록과 공연·날씨 자료에서 미리 계산한 결과입니다.
+          조건을 바꾼 재계산, 자료 등록, 실시간 갱신은 <a className="source-link" href="https://github.com/inozosa/kospo#실행" target="_blank" rel="noreferrer">로컬 실행판</a>에서 이용할 수 있습니다.</Notice>}
         {status.error && <Notice danger>{status.error}</Notice>}
         {status.loading && <p className="empty" role="status">운영 데이터를 불러오는 중…</p>}
         {status.data && <>

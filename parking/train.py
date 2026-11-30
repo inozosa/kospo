@@ -36,6 +36,7 @@ def main():
         "horizons": {str(h): engine.validation_by_horizon[h] for h in HORIZONS},
         "total_hourly": engine.total_hourly, "sarimax": engine.sarimax, "cumulative": engine.cumulative,
         "congestion": engine.congestion_accuracy, "features": engine.features,
+        "plan_validation": {str(h): engine.plan_validation[h] for h in HORIZONS},
     }
     if args.forecast_date:
         rows = engine.forecast(args.forecast_date).groupby(level="time")[list(TARGETS)].sum()

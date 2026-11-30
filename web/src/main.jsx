@@ -37,6 +37,7 @@ const STATIC_REPORT_DATES = listEnv(import.meta.env.VITE_STATIC_REPORT_DATES)
 const STATIC_NOTICE = '배포판에서는 조건을 바꿔 다시 계산하거나 자료를 등록할 수 없습니다. 저장소 README의 실행 방법으로 로컬에서 이용하세요.'
 const STATIC_MISSING = '배포판에 이 조건의 결과가 들어 있지 않습니다. 다른 날짜나 조건을 선택하세요.'
 const LABEL = { entries: '입차', exits: '출차', remaining: '잔류 차량', percent: '점유율' }
+const TARGET_SHORT = { entries: '입차', exits: '출차', remaining: '잔류' }
 const METHODS = { recommended: '평가 결과로 선택', ai: 'AI 모델', previous_day: '전일 기준', previous_week: '전주 기준' }
 const number = value => value == null || Number.isNaN(value) ? '—' : new Intl.NumberFormat('ko-KR').format(value)
 const time = value => value?.slice(11, 16) || '—'
@@ -158,6 +159,12 @@ function DateField({ value, set, options = STATIC_DATES, label }) {
     </select>
   }
   return <input aria-label={label} type="date" value={value} onChange={event => event.target.value && set(event.target.value)} />
+}
+
+function TargetSelect({ value, set }) {
+  return <select value={value} onChange={event => set(event.target.value)}>
+    {['entries', 'exits', 'remaining'].map(key => <option key={key} value={key}>{LABEL[key]}</option>)}
+  </select>
 }
 
 function GateSelect({ gates, value, set, all = true }) {
@@ -621,7 +628,7 @@ function Factors({ status, day }) {
       <Card title="예측값에 기여한 변수" detail={`${day} · TreeSHAP 기여도 (${percent ? '점유율 %p' : '차량 대수'})`}
         action={<div className="inline-controls compact">
           <GateSelect gates={status.gates} value={gate} set={setGate} all={false} /><TimeSelect value={slot} set={setSlot} />
-          <select value={target} onChange={e => setTarget(e.target.value)}>{['entries', 'exits', 'remaining'].map(key => <option key={key} value={key}>{LABEL[key]}</option>)}</select>
+          <TargetSelect value={target} set={setTarget} />
         </div>}>
         {prediction.error && <Notice danger>{prediction.error}</Notice>}
         {data ? <div aria-busy={prediction.loading}>
@@ -635,7 +642,7 @@ function Factors({ status, day }) {
         </div> : <p className="empty">예측 근거를 불러오는 중…</p>}
       </Card>
       <Card title="전체 변수 영향력" detail="평가 기간 입력 2만 건의 평균 |SHAP| (차량 대수)"
-        action={<Switch options={{ entries: '입차', exits: '출차', remaining: '잔류' }} value={globalTarget} set={setGlobalTarget} label="대상" />}>
+        action={<Switch options={TARGET_SHORT} value={globalTarget} set={setGlobalTarget} label="대상" />}>
         {global.data ? <Bars rows={global.data.factors.slice(0, 10)} unit="대" /> : <p className="empty">계산 중…</p>}
       </Card>
     </div>
@@ -677,7 +684,7 @@ function Evaluation({ status }) {
   return <>
     <Card title="시계열 검증 · 15분 × 출입구" detail={`학습 ${scores.train_range[0]} ~ ${scores.train_range[1]} (${scores.training_days}일) · 평가 ${scores.days[0]} ~ ${scores.days.at(-1)} (${scores.days.length}일) · 최종 재학습 ${scores.refit_days}일`}
       action={<div className="inline-controls compact"><Switch options={{ 1: '1일 전 예측', 7: '7일 전 예측' }} value={horizon} set={setHorizon} label="예측 시점" />
-        <Switch options={{ entries: '입차', exits: '출차', remaining: '잔류' }} value={target} set={setTarget} label="대상" /></div>}>
+        <Switch options={TARGET_SHORT} value={target} set={setTarget} label="대상" /></div>}>
       <div className="table-scroll"><table><thead><tr><th>비교 모델</th><th>MAE</th><th>RMSE</th><th>R²</th></tr></thead>
         <tbody>{scores.models.map(model => {
           const score = table[model.key]
@@ -738,7 +745,7 @@ function Backtest({ dates: allDates, status }) {
     <div className="inline-controls">
       <Input label="평가일"><select value={day} onChange={e => setDay(e.target.value)}>{dates.map(value => <option key={value} value={value}>{value} ({weekdayName(value)})</option>)}</select></Input>
       <Input label="출입구"><GateSelect gates={status.gates} value={gate} set={setGate} /></Input>
-      <Input label="지표"><select value={target} onChange={e => setTarget(e.target.value)}>{['entries', 'exits', 'remaining'].map(key => <option key={key} value={key}>{LABEL[key]}</option>)}</select></Input>
+      <Input label="지표"><TargetSelect value={target} set={setTarget} /></Input>
       <Input label="예측 시점"><select value={horizon} onChange={e => setHorizon(e.target.value)}><option value="1">1일 전</option><option value="7">7일 전</option></select></Input>
     </div>
     {trace.error && <Notice danger>{trace.error}</Notice>}

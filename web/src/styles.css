@@ -49,7 +49,6 @@ h1 { font-size: clamp(28px, 3.2vw, 38px); line-height: 1.14; letter-spacing: -.0
 .page-date input { min-height: 34px; }
 .notice { border: 1px solid #d2e3fa; background: #eaf3ff; color: #1d4778; border-radius: 9px; padding: 11px 14px; font-size: 12px; }
 .notice.danger { border-color: #f1c7c6; background: #fff0ef; color: #922e35; }
-.inline-link { border: 0; padding: 0; text-decoration: underline; background: transparent; color: #1553ac; font-weight: 700; }
 .filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .input { display: flex; flex-direction: column; gap: 5px; color: #52647b; font-size: 11px; font-weight: 700; min-width: 0; }
 select, input:not([type="checkbox"]) { background: #fff; border: 1px solid #d6e1ee; border-radius: 7px; padding: 7px 10px; min-height: 37px; color: var(--ink); font-weight: 625; font-size: 13px; max-width: 100%; }

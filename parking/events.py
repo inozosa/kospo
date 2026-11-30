@@ -162,7 +162,6 @@ class EventBook:
         self.calendar = self._calendar(root)
         self.linked = self._linked(root)
         self.linked_hours = set(self.linked.index)
-        self.linked_end = self.linked.index.max() if not self.linked.empty else None
         self._match_shows()
         self.hourly = self._hourly()
 
@@ -228,8 +227,6 @@ class EventBook:
                 by_venue[venue].append(self.show_audience[key])
         self.venue_audience = {venue: float(np.median(values)) for venue, values in by_venue.items()}
         self.default_audience = float(np.median(list(self.show_audience.values()))) if self.show_audience else 0.0
-        # 연계 데이터에 등장한 공연장만 예측 기간에도 같은 범위로 반영한다.
-        self.venues_in_scope = set(self.venue_audience)
         self._calibrate()
 
     def _calibrate(self):
@@ -352,8 +349,8 @@ class EventBook:
                 spans = []
                 for item in planned.itertuples(index=False):
                     spans.append((item.start, item.end))
-                    first_hour = item.start.floor("h") + pd.Timedelta(hours=LINKED_OFFSET_HOURS)
-                    stop_hour = (first_hour + pd.Timedelta(hours=LINKED_BLOCK_HOURS) if item.end_estimated
+                    first_hour = item.start.floor("h") + pd.Timedelta(hours=self.offset_hours)
+                    stop_hour = (first_hour + pd.Timedelta(hours=self.block_hours) if item.end_estimated
                                  else item.end.ceil("h") + pd.Timedelta(hours=1))
                     for hour in pd.date_range(first_hour, stop_hour, freq="h", inclusive="left"):
                         row = span_hours[hour]

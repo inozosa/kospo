@@ -69,6 +69,11 @@ class Snapshot:
         self.count += 1
         return data
 
+    def report(self, **params):
+        """보고서 화면의 표와 CSV 저장을 함께 받는다."""
+        self.get("/api/history", **params)
+        self.get("/api/history", **params, download="true")
+
     def flush(self):
         for key, parts in self.bundles.items():
             (self.out / f"{encode(key)}.json").write_text(json.dumps(parts, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -131,9 +136,7 @@ def main():
                         for method in METHODS:
                             snap.get("/api/forecast", day=day, days=1, interval=interval, gate=gate, method=method)
             for days in (1, 7, 31):  # 예측 보고서
-                for download in (False, True):
-                    extra = {"download": "true"} if download else {}
-                    snap.get("/api/history", start=day, days=days, gate="all", mode="forecast", period="daily", **extra)
+                snap.report(start=day, days=days, gate="all", mode="forecast", period="daily")
             print(day, snap.count, round(time.time() - started), "s", flush=True)
 
         evaluation = client.get("/api/evaluation").json()
@@ -146,17 +149,11 @@ def main():
 
         latest_week = (date.fromisoformat(status["final_training_end"]) - timedelta(days=6)).isoformat()
         report_dates = sorted({latest_week, *SHOWCASE})
-        for start in report_dates:  # 관측 보고서
-            for days in (1, 7, 31):
-                for gate in ("all", *gates):
-                    for download in (False, True):
-                        extra = {"download": "true"} if download else {}
-                        snap.get("/api/history", start=start, days=days, gate=gate, mode="actual", period="daily", **extra)
-        for gate in ("all", *gates):
-            for download in (False, True):
-                extra = {"download": "true"} if download else {}
-                snap.get("/api/history", start=status["final_training_start"], days=365, gate=gate, mode="actual",
-                         period="monthly", **extra)
+        for gate in ("all", *gates):  # 관측 보고서
+            for start in report_dates:
+                for days in (1, 7, 31):
+                    snap.report(start=start, days=days, gate=gate, mode="actual", period="daily")
+            snap.report(start=status["final_training_start"], days=365, gate=gate, mode="actual", period="monthly")
         snap.flush()
 
     env = {"VITE_STATIC": "1", "VITE_STATIC_NOW": now.isoformat(), "VITE_STATIC_DATES": ",".join(all_dates),

@@ -22,7 +22,7 @@ from .data import (DEFAULT_YEAR, MAIN_GATES, PROCESSED, RAW, ROOT, TARGETS, cong
                    history_cache_key, kst, load_history)
 from .evidence import evidence
 from .egress import ExitSettings, compare_exit_guidance
-from .model import GROUPS, HORIZONS, MODEL_NAMES, PLAN, TARGET_NAMES, Context, load_engine, load_engine_file
+from .model import GROUPS, HORIZONS, MODEL_NAMES, PLAN, Context, load_engine, load_engine_file
 from .nowcast import short_term
 from .operations import Plan, lane_defaults, recommend, simulate
 from .sources import SEOUL, live_count, setting
@@ -737,12 +737,10 @@ def departure(day: date, slot: int | None = Query(None, ge=0, le=95), gate: str 
     check_gate(engine, gate)
     events = engine.context.events.day_events(day, day, issued_at(day))
     big = [item for item in events if item["audience"] is not None and item["audience"] >= 1000]
+    # 마지막 대형 공연 시작 뒤 출차가 몰리기 직전 시각 (2025년 공연 회차의 출차 최대 시각 중앙값 - 30분)
+    guide_at = pd.Timestamp(big[-1]["start"]) + pd.Timedelta(minutes=app.state.exit_offset - 30) if big else None
     if slot is None:
-        if big:
-            moment = pd.Timestamp(big[-1]["start"]) + pd.Timedelta(minutes=app.state.exit_offset - 30)
-            slot = min(95, max(0, int((moment - kst(day)).total_seconds() // 900)))
-        else:
-            slot = 84
+        slot = min(95, max(0, int((guide_at - kst(day)).total_seconds() // 900))) if big else 84
     start = kst(day) + pd.Timedelta(minutes=15 * slot)
     end = start + pd.Timedelta(hours=4)
     frame = choose_rows(engine.forecast(day, 2, issued_at(day), method=PLAN), gate)
@@ -772,7 +770,7 @@ def departure(day: date, slot: int | None = Query(None, ge=0, le=95), gate: str 
     if next_entries > first * 0.3 and first:
         advice.append(f"같은 시간대 신규 입차 {next_entries}대 예상 · 입차 동선과 출차 동선 분리 필요")
     if big:
-        advice.append(f"출차 유도 안내는 공연 시작 {app.state.exit_offset - 30}분 후({(pd.Timestamp(big[-1]['start']) + pd.Timedelta(minutes=app.state.exit_offset - 30)).strftime('%H:%M')}) 전후 시작")
+        advice.append(f"출차 유도 안내는 공연 시작 {app.state.exit_offset - 30}분 후({guide_at.strftime('%H:%M')}) 전후 시작")
     return {"start": start.isoformat(), "slot": slot, "initial": first,
             "below_ten_percent_at": clear_at.isoformat() if clear_at is not None else None,
             "clear_minutes": int((clear_at - start).total_seconds() / 60) if clear_at is not None else None,

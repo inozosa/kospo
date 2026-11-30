@@ -275,7 +275,7 @@ def run_plan(plan, gates, stamps, arrivals, departures, exit_flow, start, kind):
 
     level = start.astype(float).copy()
     queued = np.zeros(len(gates))
-    rows, backlog_series, level_series = [], [], []
+    backlog_series, level_series = [], []
     for t in range(slots):
         demand = np.minimum(level + assigned[:, t], departures[:, t] + queued + surge[:, t])
         limit = np.full(len(gates), np.inf)
@@ -359,7 +359,7 @@ def simulate(frame, starting, plan):
                 "overflow": int(max(0, round(chosen["levels"][i, t] - chosen["effective"][i]))),
             })
     final = []
-    for i, gate in enumerate(gates):
+    for gate in gates:
         rows = [row for row in records if row["gate"] == gate]
         final.append({
             "gate": gate, "max_staff": max(row["staff"] for row in rows),

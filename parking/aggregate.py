@@ -4,7 +4,7 @@ import io
 import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from urllib.error import HTTPError
 

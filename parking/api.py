@@ -19,14 +19,12 @@ from fastapi.staticfiles import StaticFiles
 from .aggregate import AggregateForecast, CAPACITY
 from .benchmark import OFFICIAL_URL, capture, official_outlook, paired_scores
 from .data import (DEFAULT_YEAR, MAIN_GATES, PROCESSED, RAW, ROOT, TARGETS, congestion_summary, default_parking_path,
-                   demo_history, history_cache_key, kst, load_history)
+                   history_cache_key, kst, load_history)
 from .evidence import evidence
 from .egress import ExitSettings, compare_exit_guidance
-from .full_site import DEFAULT_FOLDER, MANIFEST, Exercise
-from .model import GROUPS, HORIZONS, MODEL_NAMES, TARGET_NAMES, Context, Engine, load_engine
+from .model import GROUPS, HORIZONS, MODEL_NAMES, TARGET_NAMES, Context, load_engine
 from .nowcast import short_term
 from .operations import Plan, lane_defaults, recommend, simulate
-from .practice import PRACTICE_FILE, run_practice
 from .sources import SEOUL, live_count, setting
 from .staff_data import MAX_UPLOAD, DailyStaff, StaffData, StaffEvent, with_staff_events
 from .storage import ParkingStore
@@ -39,16 +37,15 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app):
-    exercise_path = setting("PARKING_EXERCISE_DIR")
-    exercise = Exercise(Path(exercise_path)) if exercise_path else None
-    app.state.exercise = exercise
-    raw = exercise.raw / "parking" if exercise else Path(setting("PARKING_CSV") or default_parking_path())
-    year = exercise.now.year if exercise else int(setting("PARKING_YEAR") or DEFAULT_YEAR)
-    if not raw.exists() and (exercise or setting("PARKING_CSV")):
-        raise FileNotFoundError(raw)
-    data_root = exercise.raw if exercise else Path(setting("PARKING_CONTEXT_DIR") or RAW)
-    cache_dir = exercise.models if exercise else PROCESSED
-    staff = StaffData(exercise.folder / "staff" if exercise else Path(setting("PARKING_STAFF_DATA_DIR") or data_root / "staff_updates"))
+    if setting("PARKING_EXERCISE_DIR"):
+        raise ValueError("연습 데이터 설정을 제거하고 실제 입출차 자료의 경로를 지정하세요.")
+    raw = Path(setting("PARKING_CSV") or default_parking_path())
+    year = int(setting("PARKING_YEAR") or DEFAULT_YEAR)
+    data_root = Path(setting("PARKING_CONTEXT_DIR") or RAW)
+    cache_dir = PROCESSED
+    staff = StaffData(Path(setting("PARKING_STAFF_DATA_DIR") or data_root / "staff_updates"))
+    if not raw.exists() and (setting("PARKING_CSV") or not staff.paths):
+        raise FileNotFoundError(f"실제 입출차 원본이 필요합니다: {raw}")
     app.state.staff = staff
     app.state.staff_lock = asyncio.Lock()
     app.state.training_task = None
@@ -56,40 +53,33 @@ async def lifespan(app):
     app.state.history_year = year
     app.state.cache_dir = cache_dir
     context = Context(data_root)
-    if raw.exists() or staff.paths:
-        history = load_history(raw, year, cache_dir=cache_dir, additions=staff.paths)
-        if not exercise and setting("PARKING_REQUIRE_FULL_YEAR") == "1" and not history.counts.get("full_year"):
-            raise ValueError(f"{year}년 전체 날짜가 확인된 입출차 원본이 필요합니다.")
-        source = history_cache_key(raw, year, staff.paths)
-        engine = load_engine(history, source, context, cache_dir=cache_dir, log=log.info)
-    else:
-        source = "demo"
-        engine = Engine(demo_history(), context, log=log.info)
+    history = load_history(raw, year, cache_dir=cache_dir, additions=staff.paths)
+    if setting("PARKING_REQUIRE_FULL_YEAR") == "1" and not history.counts.get("full_year"):
+        raise ValueError(f"{year}년 전체 날짜가 확인된 입출차 원본이 필요합니다.")
+    source = history_cache_key(raw, year, staff.paths)
+    engine = load_engine(history, source, context, cache_dir=cache_dir, log=log.info)
     app.state.engine = with_staff_events(engine, staff.state["events"])
-    app.state.store = exercise if exercise else ParkingStore(setting("PARKING_DATABASE_URL"))
+    app.state.store = ParkingStore(setting("PARKING_DATABASE_URL"))
     app.state.store.initialize(engine.history, source)
-    app.state.aggregate = AggregateForecast(cache_dir / "aggregate.pkl") if exercise else AggregateForecast()
+    app.state.aggregate = AggregateForecast()
     quality = (raw if raw.is_dir() else raw.parent) / "quality.json"
     app.state.quality = json.loads(quality.read_text(encoding="utf-8")) if quality.is_file() else None
     market = app.state.quality and app.state.quality.get("source") == "market"
-    app.state.gate_totals = engine.history.counts.get("gate_throughput", {}) if market or exercise else {}
+    app.state.gate_totals = engine.history.counts.get("gate_throughput", {}) if market else {}
     app.state.congestion = congestion_summary(data_root)
     app.state.evidence = evidence(data_root, year)
-    if exercise:
-        app.state.evidence.update(facilities=exercise.info["facilities"], facility_source=None)
     app.state.factors = factor_tables(engine)
     app.state.exit_offset = exit_offset(engine)
-    refresh = asyncio.create_task(refresh_sources(app, data_root)) if not exercise else None
+    refresh = asyncio.create_task(refresh_sources(app, data_root))
     pending = staff.state["job"]
     if pending and pending["state"] == "training":
         app.state.training_task = asyncio.create_task(refresh_staff_history(app, pending))
     try:
         yield
     finally:
-        if refresh:
-            refresh.cancel()
-            with suppress(asyncio.CancelledError):
-                await refresh
+        refresh.cancel()
+        with suppress(asyncio.CancelledError):
+            await refresh
         if app.state.training_task:
             app.state.training_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -99,17 +89,8 @@ async def lifespan(app):
 app = FastAPI(title="올림픽공원 주차운영", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def check_exercise_folder(request, call_next):
-    exercise = getattr(app.state, "exercise", None)
-    if exercise and request.url.path.startswith("/api/") and not (exercise.folder / MANIFEST).is_file():
-        return JSONResponse({"detail": "연습 데이터 폴더가 이동되었거나 삭제되었습니다."}, status_code=410)
-    return await call_next(request)
-
-
 def current_time():
-    exercise = app.state.exercise
-    return exercise.now if exercise else datetime.now(SEOUL)
+    return datetime.now(SEOUL)
 
 
 def today():
@@ -174,10 +155,7 @@ def status():
     history = engine.history
     events = engine.context.events
     lanes = history.counts.get("lanes", {})
-    exercise = app.state.exercise
-    return {"today": today().isoformat(), "demo": history.demo, "gates": engine.gates,
-            "exercise": {"name": exercise.info["name"], "now": exercise.now.isoformat()} if exercise else None,
-            "exercise_available": (DEFAULT_FOLDER / MANIFEST).is_file(),
+    return {"today": today().isoformat(), "gates": engine.gates,
             "main_gates": [gate for gate in MAIN_GATES if gate in engine.gates],
             "history": {key: value for key, value in history.counts.items() if key not in ("lanes", "gate_throughput")},
             "lanes": lanes, "gate_throughput": history.counts.get("gate_throughput", {}),
@@ -192,15 +170,14 @@ def status():
             "congestion": app.state.congestion,
             "events": events.summary(), "holidays": len(engine.context.holidays),
             "weather": engine.context.weather.summary(),
-            "database": "연습 전용 폴더" if exercise else "PostgreSQL" if app.state.store.dsn else "파일",
+            "database": "PostgreSQL" if app.state.store.dsn else "파일",
             "features": [{"name": name, "group": GROUPS[name]} for name in engine.features],
             "selected": {target: MODEL_NAMES[method] for target, method in engine.selected.items()},
             "recommended": {target: MODEL_NAMES[method] for target, method in engine.recommended.items()},
             "recommended_by_horizon": {str(h): {t: MODEL_NAMES[m] for t, m in methods.items()}
                                        for h, methods in engine.recommended_by_horizon.items()},
             "public_events": len(engine.context.public_schedule), "exit_offset_minutes": app.state.exit_offset,
-            "quality": app.state.quality, "data_revision": app.state.staff.state["revision"],
-            "practice_available": (exercise.raw / "practice.json" if exercise else PRACTICE_FILE).is_file()}
+            "quality": app.state.quality, "data_revision": app.state.staff.state["revision"]}
 
 
 def prepare_staff_history(app, paths):
@@ -240,15 +217,6 @@ async def refresh_staff_history(app, job):
 @app.get("/api/staff-data")
 def staff_data():
     return app.state.staff.view()
-
-
-@app.get("/api/exercise/upload-example")
-def exercise_upload_example():
-    exercise = app.state.exercise
-    sample = exercise.raw / "sample-upload.csv" if exercise else None
-    if not sample or not sample.is_file():
-        raise HTTPException(404, "연습용 입출차 예제 파일이 없습니다.")
-    return FileResponse(sample, media_type="text/csv", filename="exercise-parking-upload.csv")
 
 
 @app.get("/api/staff-data/revision")
@@ -291,9 +259,8 @@ async def add_staff_history(request: Request):
             raise HTTPException(409, "자료를 학습 중입니다. 완료 뒤 다음 파일을 올려 주세요.")
         staff = app.state.staff
         engine = app.state.engine
-        known = set() if engine.history.demo else engine.day_set
         try:
-            job = await asyncio.to_thread(staff.stage_history, bytes(content), known, current_time())
+            job = await asyncio.to_thread(staff.stage_history, bytes(content), engine.day_set, current_time())
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         app.state.training_task = asyncio.create_task(refresh_staff_history(app, job))
@@ -311,12 +278,6 @@ def cached_live(minute):
 
 
 def collect_live(store, minute):
-    if isinstance(store, Exercise):
-        snapshots = store.recent_live(minute)
-        if snapshots:
-            at, count = snapshots[-1]
-            return {"available": True, "total": count, "fetched_at": at.isoformat(), "simulated": True}
-        return {"available": False, "total": None, "simulated": True}
     result = dict(cached_live(minute))
     if result["available"]:
         store.record_live(minute, datetime.fromisoformat(result["fetched_at"]), result["total"])
@@ -391,9 +352,8 @@ def parking_benchmark(days: int = Query(7, ge=1, le=31)):
     formatted = [{**row, **{key: kst(row[key]).isoformat() if row[key] else None
                            for key in ("captured_at", "target_at", "observed_at")}} for row in displayed]
     bundle = app.state.aggregate.bundle
-    simulated = bool(app.state.exercise)
-    return {"collecting": simulated or bool(store.dsn and bundle), "source": None if simulated else OFFICIAL_URL,
-            "simulated": simulated, "lookback_days": days,
+    return {"collecting": bool(store.dsn and bundle), "source": OFFICIAL_URL,
+            "lookback_days": days,
             "captured_targets": len(latest_pairs),
             "observed_targets": sum(row["observed"] is not None for row in latest_pairs.values()),
             "scores": paired_scores(paired), "rows": formatted,
@@ -513,8 +473,6 @@ def daily_table(engine):
 
 
 def factor_tables(engine):
-    if engine.history.demo:
-        return None
     table = daily_table(engine)
 
     def group(mask_or_key, labels):
@@ -558,8 +516,6 @@ def factor_tables(engine):
 
 def exit_offset(engine):
     """2025년 대형 공연(관람객 3천 명 이상) 회차에서 시작 시각부터 출차가 가장 많은 15분까지의 중앙값."""
-    if engine.history.demo:
-        return 180
     first, last = engine.history.dates[0], engine.history.dates[-1]
     sessions = engine.context.events.calendar_sessions(first, last)
     if sessions.empty:
@@ -591,8 +547,6 @@ def history(start: date, days: int = Query(7, ge=1, le=366), gate: str = "all",
             download: bool = False):
     engine = app.state.engine
     check_gate(engine, gate)
-    if mode == "actual" and engine.history.demo:
-        raise HTTPException(409, "시연용 데이터에서는 실측 보고서를 제공하지 않습니다.")
     if mode == "forecast" and days > 31:
         raise HTTPException(400, "예측 보고서는 31일까지 조회할 수 있습니다.")
     if mode == "actual":
@@ -633,11 +587,9 @@ def history(start: date, days: int = Query(7, ge=1, le=366), gate: str = "all",
         writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-        prefix = "exercise-parking" if app.state.exercise else "parking"
         return Response("﻿" + buffer.getvalue(), media_type="text/csv; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="{prefix}-{mode}-{period}-{start}.csv"'})
-    return {"gate": gate, "mode": mode, "period": period, "rows": rows, "available_days": len(days_available),
-            "simulated": bool(app.state.exercise)}
+                        headers={"Content-Disposition": f'attachment; filename="parking-{mode}-{period}-{start}.csv"'})
+    return {"gate": gate, "mode": mode, "period": period, "rows": rows, "available_days": len(days_available)}
 
 
 @app.get("/api/outlook")
@@ -704,15 +656,6 @@ def simulation(plan: Plan, day: date, slot: int = Query(64, ge=0, le=95),
     result["venue_gate"] = plan.venue_gate
     app.state.store.record_scenario(day, plan.model_dump(mode="json"), result["comparison"])
     return result
-
-
-@app.get("/api/practice")
-def practice(staff: int | None = Query(None, ge=3, le=100)):
-    try:
-        exercise = app.state.exercise
-        return run_practice(exercise.raw / "practice.json" if exercise else PRACTICE_FILE, staff)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, "등록된 연습 자료가 없습니다.") from exc
 
 
 @app.get("/api/recommendation")
@@ -873,8 +816,7 @@ def egress_plan(day, settings):
         spec = lane_defaults(lanes, gate, app.state.gate_totals)
         per_lane = spec.get("lane_throughput")
         limits[gate] = spec.get("gate_exit_capacity") or (spec["exit_lanes"] * per_lane if per_lane else None)
-    return {**compare_exit_guidance(within, limits, settings), "basis": basis,
-            "simulated": bool(app.state.exercise)}
+    return {**compare_exit_guidance(within, limits, settings), "basis": basis}
 
 
 if (DIST / "assets").is_dir():

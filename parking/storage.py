@@ -41,8 +41,6 @@ class ParkingStore:
                 PRIMARY KEY (capture_slot, target_at), CHECK (target_at > captured_at))""")
             cur.execute("CREATE INDEX IF NOT EXISTS parking_live_observed_at ON parking_live(observed_at)")
             cur.execute("CREATE INDEX IF NOT EXISTS parking_comparison_target ON parking_forecast_comparison(target_at)")
-            if history.demo:
-                return
             cur.execute("INSERT INTO parking_sources VALUES (%s) ON CONFLICT DO NOTHING RETURNING source", (source,))
             if cur.fetchone() is None:
                 return

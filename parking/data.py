@@ -120,7 +120,6 @@ class History:
     frame: pd.DataFrame
     dates: list[date]
     counts: dict
-    demo: bool = False
 
 
 LANE = re.compile(r"(입구|출구)\s*#?\s*(\d+)|CMB")
@@ -309,28 +308,6 @@ def read_history(path, year=DEFAULT_YEAR, additions=()):
          "monthly_days": dict(sorted(Counter(day.strftime("%Y-%m") for day in dates).items())),
          "missing_days": [day.isoformat() for day in sorted(calendar - set(dates))]},
     )
-
-
-def demo_history():
-    dates = pd.date_range("2025-10-06", periods=42, freq="D", tz=KST)
-    grid = pd.date_range(dates[0], dates[-1] + pd.Timedelta(days=1), freq="15min", inclusive="left")
-    hours = grid.hour + grid.minute / 60
-    weekend = 1 + 0.28 * (grid.dayofweek >= 5)
-    rng = np.random.default_rng(7)
-    frames = []
-    for label, factor in zip(MAIN_GATES, (1, 0.68, 0.84)):
-        avg_entry = factor * weekend * (35 * np.exp(-((hours - 11) / 2.7) ** 2)
-                                       + 65 * np.exp(-((hours - 16.7) / 2.1) ** 2))
-        entries = rng.poisson(avg_entry)
-        exits = np.roll(entries, 12)
-        remaining = pd.Series(entries).rolling(12, min_periods=1).sum()
-        frames.append(pd.DataFrame(
-            {"entries": entries, "exits": exits, "remaining": remaining.values, "gate": label},
-            index=grid,
-        ))
-    frame = pd.concat(frames).sort_index()
-    frame.index.name = "time"
-    return History(frame, list(dates.date), {"raw_rows": 0, "observed_days": 42, "usable_days": 42}, True)
 
 
 def optional_csv(name, columns, root=RAW):

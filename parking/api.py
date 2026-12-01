@@ -22,7 +22,7 @@ from .data import (DEFAULT_YEAR, MAIN_GATES, PROCESSED, RAW, ROOT, TARGETS, cong
                    history_cache_key, kst, load_history)
 from .evidence import evidence
 from .egress import ExitSettings, compare_exit_guidance
-from .model import GROUPS, HORIZONS, MODEL_NAMES, PLAN, Context, load_engine, load_engine_file
+from .model import GROUPS, HORIZONS, MODEL_NAMES, PLAN, Context, classification, load_engine, load_engine_file
 from .nowcast import short_term
 from .operations import Plan, lane_defaults, recommend, simulate
 from .sources import SEOUL, live_count, setting
@@ -137,7 +137,18 @@ def spans(series, threshold):
     return result
 
 
-def summarize(frame, capacity=None):
+def risk_summary(upper, capacity):
+    """상위 80% 예측(배치용)으로 본 혼잡·만차 가능 구간.
+
+    중앙값 예측은 공연 피크를 낮게 잡아 혼잡을 대부분 놓친다(월별 롤링 검증에서 혼잡 출입구·날의 22%만 탐지).
+    상위 80% 예측으로 판정하면 정밀도를 유지한 채 44%를 미리 잡았다."""
+    percent = upper / capacity * 100
+    busy, full = spans(percent, BUSY), spans(percent, FULL)
+    return {"risk_peak_percent": round(float(percent.max()), 1), "risk_busy_windows": busy, "risk_full_windows": full,
+            "risk_full_at": full[0]["start"] if full else None}
+
+
+def summarize(frame, capacity=None, upper=None):
     peak = frame["remaining"].idxmax()
     result = {"entry_total": int(frame["entries"].sum()), "exit_total": int(frame["exits"].sum()),
               "peak_remaining": int(frame.at[peak, "remaining"]), "peak_time": peak.isoformat(),
@@ -150,6 +161,8 @@ def summarize(frame, capacity=None):
         full = spans(percent, FULL)
         result.update({"capacity": capacity, "peak_percent": round(float(percent.max()), 1),
                        "busy_windows": busy, "full_windows": full, "full_at": full[0]["start"] if full else None})
+        if upper is not None:
+            result.update(risk_summary(upper["remaining"], capacity))
     return result
 
 
@@ -400,7 +413,9 @@ def forecast(day: date | None = None, days: int = Query(1, ge=1, le=7),
                  "percent": round(row["remaining"] / capacity * 100, 1) if capacity else None}
                 for stamp, row in timeline.iterrows()]
     selected = engine.gates if gate == "all" else [gate]
-    by_gate = [{"gate": name, **summarize(choose_rows(full, name), engine.capacity.get(name))} for name in selected]
+    upper = engine.forecast(day, days, issued, method=PLAN)
+    by_gate = [{"gate": name, **summarize(choose_rows(full, name), engine.capacity.get(name), choose_rows(upper, name))}
+               for name in selected]
     main = [name for name in MAIN_GATES if name in engine.gates]
     hourly = {}
     for name in main:
@@ -437,6 +452,29 @@ def importance(target: Literal["entries", "exits", "remaining"] = "remaining"):
     return {"target": target, "model": MODEL_NAMES[engine.selected[target]], "factors": engine.global_importance(target)}
 
 
+def busy_detection(engine):
+    """평가 기간(1일 전 발행)의 혼잡(85%) 판정: 일반 예측과 상위 80% 예측(배치용).
+    15분 구간 단위와, 운영 계획에서 쓰는 출입구·날짜 단위를 함께 본다."""
+    rows = engine.holdout
+    methods = {"general": engine.selected["remaining"], "upper": PLAN}
+    result = {}
+    for gate in (name for name in MAIN_GATES if name in engine.gates):
+        part = rows[rows["gate"] == gate]
+        # 평가 당시 기준(학습 기간으로 정한 수용 대수의 85%). 최종 재학습의 수용 대수는 평가 기간 피크까지 포함한다.
+        limit = engine.congestion_accuracy[gate]["threshold"]
+        actual = part["remaining"].to_numpy() >= limit
+        days = pd.Index(pd.DatetimeIndex(part["time"]).date)
+        actual_days = pd.Series(actual).groupby(days).any().to_numpy()
+        result[gate] = {}
+        for key, method in methods.items():
+            if f"{method}_remaining" not in part:
+                continue
+            predicted = part[f"{method}_remaining"].to_numpy() >= limit
+            predicted_days = pd.Series(predicted).groupby(days).any().to_numpy()
+            result[gate][key] = {"slots": classification(actual, predicted), "days": classification(actual_days, predicted_days)}
+    return result
+
+
 @app.get("/api/evaluation")
 def evaluation():
     engine = app.state.engine
@@ -448,7 +486,7 @@ def evaluation():
             "total_hourly": engine.total_hourly, "selected": engine.selected, "recommended": engine.recommended,
             "recommended_by_horizon": {str(h): methods for h, methods in engine.recommended_by_horizon.items()},
             "sarimax": engine.sarimax, "cumulative": engine.cumulative, "congestion": engine.congestion_accuracy,
-            "capacity": engine.capacity, "thresholds": {"busy": BUSY},
+            "capacity": engine.capacity, "thresholds": {"busy": BUSY}, "busy_detection": busy_detection(engine),
             "plan_validation": {str(h): scores for h, scores in getattr(engine, "plan_validation", {}).items()}}
 
 
@@ -623,22 +661,36 @@ def outlook(start: date | None = None, days: int = Query(14, ge=1, le=31)):
     engine = app.state.engine
     start = start or today()
     frame = engine.forecast(start, days, issued_at(start))
+    upper_frame = engine.forecast(start, days, issued_at(start), method=PLAN)
     main = [gate for gate in MAIN_GATES if gate in engine.gates]
     result = []
     for offset in range(days):
         day = start + timedelta(days=offset)
         part = frame[pd.Index(frame.index.date) == day]
+        upper_part = upper_frame[pd.Index(upper_frame.index.date) == day]
         gates = []
         for gate in main:
-            summary = summarize(choose_rows(part, gate), engine.capacity[gate])
+            summary = summarize(choose_rows(part, gate), engine.capacity[gate], choose_rows(upper_part, gate))
             gates.append({"gate": gate, "peak_percent": summary["peak_percent"], "peak_time": summary["peak_time"],
                           "busy": bool(summary["busy_windows"]), "busy_windows": summary["busy_windows"],
-                          "full_at": summary["full_at"], "full_windows": summary["full_windows"]})
+                          "full_at": summary["full_at"], "full_windows": summary["full_windows"],
+                          "risk_peak_percent": summary["risk_peak_percent"], "risk_busy": bool(summary["risk_busy_windows"]),
+                          "risk_busy_windows": summary["risk_busy_windows"], "risk_full_at": summary["risk_full_at"]})
         events = engine.context.events.day_events(day, day, issued_at(start))
         worst = max(gates, key=lambda item: item["peak_percent"]) if gates else None
+        if worst and worst["full_at"]:
+            level = "만차"
+        elif worst and worst["busy"]:
+            level = "혼잡"
+        else:
+            # 중앙값으로는 기준 아래지만 상위 80% 예측이 넘는 날: 공연일 피크 과소 예측을 보완하는 '가능' 등급
+            worst = max(gates, key=lambda item: item["risk_peak_percent"]) if gates else None
+            level = "만차 가능" if worst and worst["risk_full_at"] else "혼잡 가능" if worst and worst["risk_busy"] else "보통"
+            if level == "보통":
+                worst = max(gates, key=lambda item: item["peak_percent"]) if gates else None
         result.append({"date": day.isoformat(), "holiday": engine.context.holidays.get(day.isoformat()),
                        "entries": int(part["entries"].sum()), "events": events, "gates": gates, "worst": worst,
-                       "level": "만차" if worst and worst["full_at"] else "혼잡" if worst and worst["busy"] else "보통"})
+                       "level": level})
     return {"start": start.isoformat(), "days": result}
 
 

@@ -115,7 +115,9 @@ gcloud run deploy kospo-parking --source deploy\server-build --project=kospo-par
   --allow-unauthenticated --memory=2Gi --cpu=2 --concurrency=8 --min-instances=0 --max-instances=2 --timeout=300 --cpu-boost
 .\.venv\Scripts\python.exe -m pip install httpx
 .\.venv\Scripts\python.exe deploy\build_static.py --engine data\processed\engine-<학습한 엔진>.pkl --api <Cloud Run 서비스 URL>
-npx vercel deploy deploy/site --prod --yes --project kospo-parking
+npx vercel link --cwd deploy/site --project kospo-parking --yes
+Remove-Item deploy/site/.env.local, deploy/site/.gitignore -ErrorAction SilentlyContinue  # link가 받은 개발용 토큰은 올리지 않는다
+npx vercel deploy --cwd deploy/site --prod --yes
 ```
 
 - `stage_server.py`는 서버용 화면을 빌드하고 코드·자료·엔진을 모은다. 전역 SHAP 중요도는 엔진에 미리 계산해 넣는다(서버에서 처음 계산하면 대상별 40~100초가 걸려 화면의 60초 응답 한도를 넘는다). 엔진은 다시 저장해 이 PC의 폴더 경로를 빼 둔다(Windows에서 만든 경로 객체는 리눅스에서 열리지 않는다). 컨테이너는 `PARKING_ENGINE_FILE`로 이 엔진을 바로 불러온다. 원본 파일의 수정 시각이 바뀐 서버에서는 캐시 키가 달라져 처음부터 다시 학습하게 되기 때문이다.
@@ -230,6 +232,8 @@ npx vercel deploy deploy/site --prod --yes --project kospo-parking
 - **SARIMAX**는 이어진 시계열이 필요해 1/1~9/11로 학습하고 9/12~12/6을 하루씩 롤링 예측했다(말일 결측은 칼만 필터가 건너뜀). 시간별 전체 합계 MAE: 입차 SARIMAX 118.9 · XGBoost 71.8 · 전주 기준 93.7 / 출차 103.9 · 79.0 · 98.7 / 잔류 296.3 · LightGBM 177.8 · 전일 기준 243.1.
 - **잔류 차량 산출 방식**: 직접 예측(MAE 177.1) > 입차·출차 예측 누적(217.1), 전체 합계 15분 기준.
 - **혼잡(85%) 판정 (일반 예측)**: 동2문 정밀도 0.73·재현율 0.12(실제 307구간), 북2문 0.70·0.15(233구간), 남2문은 실제 72구간을 잡지 못했다. 피크를 낮게 예측해 혼잡 대부분을 놓치므로 배치 계산에는 상위 분위 예측을 쓴다.
+- **혼잡 가능 등급 (상위 80% 예측)**: 화면은 일반 예측이 85%를 넘으면 '혼잡 예상', 일반 예측은 아래지만 상위 80% 예측이 넘으면 '혼잡 가능'으로 표시한다. 4~12월 월별 롤링 검증에서 주요 3개 출입구의 혼잡일(출입구·날짜) 80일 중 일반 예측은 22.5%(정밀도 62%, 오경보 11일), 상위 80% 예측은 43.8%(정밀도 65%, 오경보 19일)를 미리 잡았다. 상위 90%는 62.5%를 잡지만 오경보가 34일로 늘어 쓰지 않았다.
+- **공연일 피크 과소 예측의 원인**: 평가 기간(9~12월) 큰 공연일의 3개 출입구 피크 평균은 2,396대로 학습 기간(1~9월) 1,747대보다 높다. 관람객 1명당 증가(0.032~0.034대)는 같고 기본 수준(절편 1,281 → 1,942대)이 높다. 가을 주말 방문객 증가로 보인다. 손실 함수(L2·Huber·가중치), 공연일 전용 모델, 기준일을 전주·최근 같은 유형 날로 바꾸는 방법을 시험했으나 월별 롤링 검증에서 일관되게 낫지 않았다(전주 기준 전환은 9·11월에만 좋아지고 5·6·8·10월에 나빠짐). 평균을 맞추는 예측은 도착 시각과 규모의 불확실성 때문에 피크를 평평하게 그리므로, 혼잡 여부는 분위 예측으로 판정한다.
 - 오차가 가장 큰 구간은 대형 공연일의 주요 출입구 피크다. 실제 관람객 수를 미리 넣은 실험에서도 공연일 오차는 조금만 줄었다. 공개 관람객 수가 공원 전체 시간별 합계라 공연장·출입구별 쏠림을 알 수 없기 때문이다. 회차별 예매 좌석 수와 출입구·구역 대응표가 있으면 줄일 수 있다.
 
 ## 의사결정 알고리즘

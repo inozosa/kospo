@@ -81,6 +81,10 @@ const clockRange = (start, end) => end
   : `${time(start)} 이후`
 const peakWindow = (gate, key) => gate[key]?.find(window => window.start <= gate.peak_time
   && (!window.end || gate.peak_time < window.end))
+// 날짜 등급: 혼잡·만차는 일반 예측, '혼잡 가능'·'만차 가능'은 상위 80% 예측(일반 예측은 공연 피크를 낮게 잡는다)이 기준을 넘는 날
+const levelClass = level => level === '만차' ? 'full' : level === '혼잡' ? 'busy' : level?.endsWith('가능') ? 'watch' : 'ok'
+const levelLabel = row => row.level === '보통' ? '보통' : `${row.worst.gate} ${row.level}${row.level.endsWith('가능') ? '' : ' 예상'}`
+const RISK_NOTE = '혼잡 가능: 일반 예측은 기준 아래지만, 공연일 피크 과소 예측을 감안한 상위 80% 예측으로는 기준을 넘는 시간대'
 // 정적 응답 파일 이름: 요청 경로와 정렬한 조건(갱신용 revision·reload 제외)을 base64url로 바꾼다.
 // 조합이 많은 요청은 일부 조건을 한 파일에 묶는다 (deploy/build_static.py와 같은 규칙).
 const STATIC_BUNDLES = { '/api/explain': ['slot'], '/api/backtest': ['gate', 'target', 'horizon'] }
@@ -318,13 +322,14 @@ function OccupancyTable({ rows, gates, thresholds, every = 1 }) {
 function GateOutlook({ data, thresholds, setGate }) {
   const rows = data.by_gate.filter(row => row.capacity && row.capacity > 10).sort((a, b) => (b.peak_percent ?? 0) - (a.peak_percent ?? 0))
   return <div className="table-scroll"><table><thead><tr>
-    <th>출입구</th><th>최대 점유율</th><th>최대 잔류</th><th>혼잡 구간 (시작~해소)</th><th>만차 예상</th><th>입차 · 집중</th><th>출차 · 집중</th>
+    <th>출입구</th><th>최대 점유율</th><th>최대 잔류</th><th>혼잡 구간 (시작~해소)</th><th>혼잡 가능 (상위 80%)</th><th>만차 예상</th><th>입차 · 집중</th><th>출차 · 집중</th>
   </tr></thead><tbody>
     {rows.map(row => <tr key={row.gate}>
       <td>{setGate ? <button className="table-link" onClick={() => setGate(row.gate)}><MapPin size={14} />{row.gate}</button> : row.gate}</td>
       <td><Chip percent={row.peak_percent} thresholds={thresholds} /></td>
       <td>{number(row.peak_remaining)}대 · {data.days > 1 ? dateAndTime(row.peak_time) : time(row.peak_time)}</td>
       <td>{windowText(row.busy_windows)}</td>
+      <td>{row.risk_peak_percent == null ? '—' : <><Chip percent={row.risk_peak_percent} thresholds={thresholds} /> <small className="muted">{windowText(row.risk_busy_windows)}</small></>}</td>
       <td>{row.full_at ? <Chip percent={100} thresholds={thresholds}>{dateAndTime(row.full_at)}</Chip> : '—'}</td>
       <td>{number(row.entry_total)}대 · {time(row.peak_entry_time)}</td>
       <td>{number(row.exit_total)}대 · {time(row.peak_exit_time)}</td>
@@ -341,8 +346,8 @@ function Comparison({ rows }) {
 }
 
 // ----- 운영 현황 -----
-function remainingWindow(gate, after) {
-  return gate.busy_windows.find(window => !after || !window.end || window.end > after)
+function remainingWindow(gate, after, key = 'busy_windows') {
+  return (gate[key] ?? []).find(window => !after || !window.end || window.end > after)
 }
 
 function eventTiming(event, showDate = false) {
@@ -367,17 +372,20 @@ function EventSchedule({ events, after, showDate = false }) {
 function GateBrief({ rows, after }) {
   const at = time
   return <ul className="gate-brief">{rows.map(row => {
-    const window = remainingWindow(row, after)
+    const expected = remainingWindow(row, after)
+    const possible = !expected && remainingWindow(row, after, 'risk_busy_windows')
+    const window = expected || possible
     const full = row.full_at && (!after || row.full_at >= after)
     const exit = row.peak_exit_time && (!after || row.peak_exit_time >= after)
-    const level = full ? '만차 예상' : window ? '혼잡 예상' : '혼잡 예보 없음'
+    const level = full ? '만차 예상' : expected ? '혼잡 예상' : possible ? '혼잡 가능' : '혼잡 예보 없음'
     return <li key={row.gate}>
       <div className="gate-name"><MapPin size={17} aria-hidden="true" /><strong>{row.gate}</strong></div>
       <div className="gate-timing">
         <strong>{window ? `${at(window.start)}~${window.end ? at(window.end) : '이후'}` : full ? at(row.full_at) : exit ? `${at(row.peak_exit_time)} 출차 집중` : null}</strong>
         {window && full && <small>{at(row.full_at)}부터 만차 예상</small>}
+        {possible && <small>상위 80% 예측 기준</small>}
       </div>
-      <span className={`level ${full ? 'full' : window ? 'busy' : 'ok'}`}>{level}</span>
+      <span className={`level ${full ? 'full' : expected ? 'busy' : possible ? 'watch' : 'ok'}`}>{level}</span>
     </li>
   })}</ul>
 }
@@ -391,6 +399,14 @@ function shiftFocus(gates, events, after) {
     const active = after && window.start <= after
     return { title: `${gate.gate} 혼잡 ${active ? '대응' : '대비'}`, time: `${time(window.start)}~${window.end ? time(window.end) : '이후'} 혼잡 예상`,
       action: '안내 인력 배치와 인접 출입구 분산 가능 여부를 확인하세요.' }
+  }
+  const possible = gates.map(gate => ({ gate, window: remainingWindow(gate, after, 'risk_busy_windows') }))
+    .filter(item => item.window)
+    .sort((a, b) => a.window.start.localeCompare(b.window.start) || b.gate.risk_peak_percent - a.gate.risk_peak_percent)[0]
+  if (possible) {
+    const { gate, window } = possible
+    return { title: `${gate.gate} 혼잡 가능성 대비`, time: `${time(window.start)}~${window.end ? time(window.end) : '이후'} 혼잡 가능 (상위 80% 예측)`,
+      action: '공연일 피크는 일반 예측보다 높게 나타나는 경우가 많습니다. 현장 실측을 보며 안내 인력과 인접 출입구 유도를 준비하세요.' }
   }
   const event = events.filter(item => item.end && item.time_parsed !== false
       && (!after || (Date.parse(item.end) >= Date.parse(after) - 90 * 60_000 && Date.parse(item.end) <= Date.parse(after) + 3 * 3_600_000)))
@@ -519,12 +535,15 @@ function ForecastFocus({ day, days, gates, events, thresholds, openPlan }) {
   if (!gate) return null
   const busy = peakWindow(gate, 'busy_windows')
   const full = peakWindow(gate, 'full_windows')
+  const riskGate = !busy && [...gates].filter(item => item.risk_busy_windows?.length)
+    .sort((a, b) => b.risk_peak_percent - a.risk_peak_percent)[0]
+  const possible = riskGate?.risk_busy_windows[0]
   const event = events.find(item => item.gate === gate.gate && item.start.slice(0, 10) === gate.peak_time.slice(0, 10))
   const at = days > 1 ? dateAndTime : time
-  return <section className={`forecast-focus ${full ? 'full' : busy ? 'busy' : 'ok'}`} aria-labelledby="forecast-focus-title">
+  return <section className={`forecast-focus ${full ? 'full' : busy ? 'busy' : possible ? 'watch' : 'ok'}`} aria-labelledby="forecast-focus-title">
     <div className="forecast-focus-top">
       <div><p>{workDate(day)}{days > 1 && `부터 ${days}일`}</p>
-        <h2 id="forecast-focus-title">{busy ? `${gate.gate} ${full ? '만차' : '혼잡'} 예상` : '주요 출입구 혼잡 예보 없음'}</h2>
+        <h2 id="forecast-focus-title">{busy ? `${gate.gate} ${full ? '만차' : '혼잡'} 예상` : possible ? `${riskGate.gate} 혼잡 가능` : '주요 출입구 혼잡 예보 없음'}</h2>
         {event && <div className="forecast-event"><CalendarDays size={16} aria-hidden="true" />
           <span>{event.venue} 공연 {time(event.start)} 시작{event.end && ` · ${time(event.end)} ${event.end_estimated ? '종료 예상' : '종료'}`}</span>
         </div>}
@@ -533,12 +552,14 @@ function ForecastFocus({ day, days, gates, events, thresholds, openPlan }) {
     </div>
     <dl className="forecast-milestones">
       {busy && <div><dt>혼잡 시작 예상</dt><dd>{at(busy.start)}</dd><small>기준 수용 대수의 {thresholds.busy}% 이상</small></div>}
+      {possible && <div><dt>혼잡 가능 구간</dt><dd>{at(possible.start)}~{possible.end ? at(possible.end) : '이후'}</dd>
+        <small>상위 80% 예측 {number(riskGate.risk_peak_percent)}% · 일반 예측 {number(riskGate.peak_percent)}%</small></div>}
       {full && <div><dt>만차 시작 예상</dt><dd>{at(full.start)}</dd><small>{full.end ? `${at(full.end)} 만차 해소 예상` : '조회 범위 내 해소 확인 어려움'}</small></div>}
       <div><dt>주차 차량이 가장 많은 시각</dt><dd>{at(gate.peak_time)}</dd>
         <small>{busy ? `예상 점유율 ${number(gate.peak_percent)}%` : `${gate.gate} · 예상 점유율 ${number(gate.peak_percent)}%`}</small></div>
       {busy && <div><dt>혼잡 해소 예상</dt><dd>{busy.end ? at(busy.end) : '계속 예상'}</dd><small>{busy.end ? `${thresholds.busy}% 기준 아래로 감소` : '조회 범위 내 해소 확인 어려움'}</small></div>}
     </dl>
-    <p className="forecast-note">과거 입출차로 추정한 출입구별 이용 전망입니다. 만차 안내는 현장 상황을 확인한 뒤 결정하세요.</p>
+    <p className="forecast-note">과거 입출차로 추정한 출입구별 이용 전망입니다. 만차 안내는 현장 상황을 확인한 뒤 결정하세요.{possible ? ` ${RISK_NOTE}입니다.` : ''}</p>
   </section>
 }
 
@@ -550,6 +571,8 @@ function GateForecastList({ rows, days }) {
       <th scope="row">{gate.gate}</th>
       <td>{gate.busy_windows.length ? gate.busy_windows.map(window => (
         <span className="gate-forecast-range" key={window.start}>{at(window.start)}~{window.end ? at(window.end) : '이후'}</span>
+      )) : gate.risk_busy_windows?.length ? gate.risk_busy_windows.map(window => (
+        <span className="gate-forecast-range possible" key={window.start}>{at(window.start)}~{window.end ? at(window.end) : '이후'} 혼잡 가능</span>
       )) : '혼잡 예보 없음'}</td>
       <td>{at(gate.peak_exit_time)}</td>
     </tr>)}</tbody>
@@ -574,7 +597,7 @@ function ForecastPanel({ status, settings, change, navigate }) {
         const risk = row.level !== '보통'
         return <button className="day-tile" key={row.date} aria-pressed={row.date === settings.date && settings.days === 1} onClick={() => chooseDay(row.date)}>
           <strong>{row.date === status.today ? '오늘' : `${row.date.slice(5).replace('-', '/')} (${weekdayName(row.date)})`}</strong>
-          <span className={`level ${row.level === '만차' ? 'full' : risk ? 'busy' : 'ok'}`}>{risk ? `${row.worst.gate} ${row.level} 예상` : '보통'}</span>
+          <span className={`level ${levelClass(row.level)}`}>{levelLabel(row)}</span>
           <small>{risk ? `가장 붐빌 때 ${time(row.worst.peak_time)}` : row.events.length ? `공연 ${row.events.length}회` : '공연 없음'}</small>
         </button>
       })}</div>}
@@ -635,12 +658,12 @@ function ForecastPanel({ status, settings, change, navigate }) {
       </Card>}
       </Disclosure>
     </div>}
-    <Disclosure title="14일 전체 비교표" lazy><Card title="날짜별 혼잡도 비교" detail="출입구별 예상 최대 점유율">
+    <Disclosure title="14일 전체 비교표" lazy><Card title="날짜별 혼잡도 비교" detail={`출입구별 예상 최대 점유율 · ${RISK_NOTE}`}>
       {outlook.error && <Notice danger>{outlook.error}</Notice>}
       {outlook.data && <div className="table-scroll"><table><thead><tr><th>날짜</th><th>등급</th>{status.main_gates.map(gate => <th key={gate}>{gate}</th>)}<th>예상 입차</th><th>공연</th></tr></thead>
         <tbody>{outlook.data.days.map(row => <tr key={row.date}>
           <td><button className="table-link" onClick={() => chooseDay(row.date)}>{row.date.slice(5)} ({weekdayName(row.date)}){row.holiday ? ' · 휴일' : ''}</button></td>
-          <td><span className={`chip ${row.level === '만차' ? 'full' : row.level === '혼잡' ? 'busy' : 'ok'}`}>{row.level}</span></td>
+          <td><span className={`chip ${levelClass(row.level)}`}>{row.level}</span></td>
           {row.gates.map(item => <td key={item.gate}><Chip percent={item.peak_percent} thresholds={thresholds} /> <small className="muted">{time(item.peak_time)}</small></td>)}
           <td>{number(row.entries)}대</td><td className="wrap">{row.events.length ? [...new Set(row.events.map(event => event.venue))].join(', ') : '—'}</td>
         </tr>)}</tbody></table></div>}
@@ -753,6 +776,15 @@ function Evaluation({ status }) {
           <td>{number(row.actual_slots)}</td><td>{number(row.predicted_slots)}</td><td>{row.precision ?? '—'}</td><td>{row.recall ?? '—'}</td>
           <td>{row.f1 ?? '—'}</td><td>{(row.accuracy * 100).toFixed(1)}%</td><td>{row.peak_time_error_median_minutes}분</td></tr>)}</tbody></table></div>
     </Card>
+    {scores.busy_detection && <Card title="혼잡 판정: 일반 예측 vs 상위 80% 예측"
+      detail="일반 예측은 공연일 피크를 낮게 잡습니다. 화면의 '혼잡 가능'은 상위 80% 예측으로 판정합니다. 출입구·날짜 단위는 하루 중 한 번이라도 혼잡했는지 봅니다 (1일 전 예측).">
+      <div className="table-scroll"><table><thead><tr><th>출입구</th><th>판정 기준</th><th>실제 혼잡일</th><th>미리 잡은 날</th><th>날짜 재현율</th><th>날짜 정밀도</th><th>구간 재현율</th><th>구간 정밀도</th></tr></thead>
+        <tbody>{Object.entries(scores.busy_detection).flatMap(([gate, kinds]) => Object.entries(kinds).map(([kind, row]) => <tr key={gate + kind}>
+          <td>{gate}</td><td>{kind === 'upper' ? '상위 80% (혼잡 가능)' : '일반 예측 (혼잡 예상)'}</td>
+          <td>{number(row.days.actual_slots)}일</td><td>{number(Math.round((row.days.recall ?? 0) * row.days.actual_slots))}일</td>
+          <td>{row.days.recall ?? '—'}</td><td>{row.days.precision ?? '—'}</td><td>{row.slots.recall ?? '—'}</td><td>{row.slots.precision ?? '—'}</td></tr>))}</tbody></table></div>
+      <div className="card-footnote">2025년 4~12월 월별 롤링 검증(각 달을 그 이전 날짜로 학습)에서 주요 3개 출입구의 혼잡일 80일 중 일반 예측은 22.5%(정밀도 62%), 상위 80% 예측은 43.8%(정밀도 65%)를 미리 잡았습니다.</div>
+    </Card>}
     <Card title="만차 시간대 판정" detail="추정 기준 수용 대수 100%를 넘은 15분 구간 · 1일 전 예측">
       <div className="table-scroll"><table><thead><tr><th>출입구</th><th>관측 구간</th><th>예측 구간</th><th>정밀도</th><th>재현율</th><th>정확도</th></tr></thead>
         <tbody>{Object.entries(scores.congestion).filter(([, row]) => row.full).map(([gate, row]) => <tr key={gate}><td>{gate}</td><td>{number(row.full.actual_slots)}</td>
@@ -1191,7 +1223,7 @@ function Reports({ status, day }) {
     <Card title="향후 행사 대비" detail="앞으로 14일 중 혼잡이 예상되는 날" extra="staff-card">
         {outlook.error && <Notice danger>{outlook.error}</Notice>}
         {outlook.data && <div className="context-list">{outlook.data.days.filter(row => row.level !== '보통').slice(0, 8).map(row => <div key={row.date}><AlertTriangle size={16} /><span>
-          <strong>{row.date.slice(5)} ({weekdayName(row.date)}) · {time(row.worst.peak_time)} 전후 {row.worst.gate} {row.level} 예상</strong>
+          <strong>{row.date.slice(5)} ({weekdayName(row.date)}) · {time(row.worst.peak_time)} 전후 {levelLabel(row)}</strong>
           <small>{row.events.length ? row.events.map(event => `${event.venue} ${time(event.start)}`).join(', ') : '공연 없음'} · 안내 인력과 인접 출입구 유도 준비</small>
         </span></div>)}{!outlook.data.days.some(row => row.level !== '보통') && <div><Sparkles size={16} /><span><strong>혼잡 기준을 넘는 날이 예상되지 않습니다.</strong></span></div>}</div>}
     </Card>

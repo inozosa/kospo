@@ -202,7 +202,8 @@ table.heat td { padding-block: 6px; }
 .live-trend { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 9px; display: flex; gap: 8px; align-items: center; color: var(--work-green); font-weight: 700; font-size: 14px; }
 .level { display: inline-flex; width: fit-content; align-items: center; justify-content: center; padding: 3px 9px; border-radius: 6px; background: #eef2ef; color: #4b5c52; font-size: 13px; font-weight: 750; white-space: nowrap; }
 .level.ok { background: #e9f4ed; color: #226149; }
-.level.watch, .level.busy { background: #fff1dc; color: #814715; }
+.level.busy { background: #fff1dc; color: #814715; }
+.level.watch { background: #fff8e6; color: #7a5410; box-shadow: inset 0 0 0 1px #f0dca8; }
 .level.full { background: #fbe9e5; color: #933731; }
 .gate-brief, .event-schedule { list-style: none; margin: 0; padding: 0 21px 10px; }
 .gate-brief li { display: grid; grid-template-columns: minmax(66px, .85fr) minmax(90px, 1.55fr) auto; align-items: center; gap: 10px; min-height: 57px; border-top: 1px solid var(--line); padding: 7px 0; }
@@ -242,6 +243,8 @@ table.heat td { padding-block: 6px; }
 .departure-brief span { margin-top: 3px; }
 .forecast-focus, .dispatch-header { border: 1px solid #c7ded1; border-radius: 14px; padding: 19px 22px; background: #ecf5ef; }
 .forecast-focus.busy { background: #fff7ea; border-color: #efdbc0; }
+.forecast-focus.watch { background: #fffbef; border-color: #f0e2b8; }
+.gate-forecast-range.possible { color: #7a5410; }
 .forecast-focus.full { background: #fff2ef; border-color: #efcdc6; }
 .forecast-focus-top, .dispatch-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .forecast-focus-top p, .dispatch-header p { color: var(--muted); font-size: 14px; }

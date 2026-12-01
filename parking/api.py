@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .aggregate import AggregateForecast, CAPACITY
+from .aggregate import AggregateForecast, CAPACITY, read_public_day
 from .benchmark import OFFICIAL_URL, capture, official_outlook, paired_scores
 from .data import (DEFAULT_YEAR, MAIN_GATES, PROCESSED, RAW, ROOT, TARGETS, congestion_summary, default_parking_path,
                    history_cache_key, kst, load_history)
@@ -281,6 +281,26 @@ def cached_live(minute):
     return {"available": True, "total": count, "fetched_at": datetime.now(SEOUL).isoformat()}
 
 
+@lru_cache(maxsize=2)
+def cached_public_log(bucket):
+    """공개 실시간 로그(5분 간격)의 오늘·어제 기록. 2분 단위로 한 번만 받는다."""
+    rows = []
+    for day in (bucket.date() - timedelta(days=1), bucket.date()):
+        try:
+            rows.extend(read_public_day(day, timeout=4))
+        except (OSError, ValueError, KeyError) as exc:
+            log.info("Public parking log unavailable: %s", type(exc).__name__)
+    return tuple(rows)
+
+
+def recent_snapshots(store, now):
+    """서버가 모은 실측에 공개 로그를 더한다. Cloud Run은 요청이 없으면 CPU가 멈춰 직전 15~60분 실측이 비기 쉽다."""
+    oldest = now - timedelta(minutes=90)
+    bucket = now.replace(minute=now.minute - now.minute % 2, second=0, microsecond=0)
+    public = [(at.to_pydatetime(), total) for at, total in cached_public_log(bucket) if oldest <= at <= now]
+    return sorted([*public, *store.recent_live(now)], key=lambda row: row[0])
+
+
 def collect_live(store, minute):
     result = dict(cached_live(minute))
     if result["available"]:
@@ -322,7 +342,7 @@ def live():
     current = current_time()
     result = collect_live(app.state.store, current.replace(second=0, microsecond=0))
     engine = app.state.engine
-    snapshots = app.state.store.recent_live(current)
+    snapshots = recent_snapshots(app.state.store, current)
     if result.get("available"):
         now = kst(current).floor("15min")
         frame = engine.forecast(now.date(), 1, issued_at(now.date()))

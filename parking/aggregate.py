@@ -38,9 +38,9 @@ FEATURE_COLUMNS = ("current", "level_gap", "profile_change", "clock_sin", "clock
                    "change_15", "change_30", "change_60", "available_15", "available_30", "available_60")
 
 
-def read_public_day(day):
+def read_public_day(day, timeout=15):
     try:
-        with request(f"{SOURCE}/{day}.csv", timeout=15) as response:
+        with request(f"{SOURCE}/{day}.csv", timeout=timeout) as response:
             frame = pd.read_csv(io.BytesIO(response.read()))
     except HTTPError as exc:
         if exc.code == 404:
@@ -259,7 +259,11 @@ class AggregateForecast:
         recent = on_grid(snapshots, lag_index)
         current, *past = recent.to_numpy()
         if pd.isna(current):
-            return None
+            # 막 켜진 서버는 첫 실측이 5분 기준 시각 뒤에 들어온다. 기준 시각 뒤 5분 안의 가장 새 실측을 쓴다.
+            after = [count for at, count in snapshots if anchor < kst(at) <= min(kst(now), anchor + pd.Timedelta(STEP))]
+            if not after:
+                return None
+            current = float(after[-1])
         rows = []
         for h in HORIZONS:
             x = features(anchor, current, past, h, self.bundle["profile"], self.calendar).reshape(1, -1)

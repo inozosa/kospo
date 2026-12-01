@@ -32,6 +32,9 @@ from .weather import LATEST, WeatherBook, collect
 
 DIST = ROOT / "web" / "dist"
 BUSY, FULL = 85, 100
+# '혼잡 가능': 상위 80% 예측이 수용 대수의 이 비율을 넘는 시간대. 2025년 4~12월 월별 롤링 검증에서 85%로 두면
+# 남2문 가을(9~12월) 혼잡일 8일 중 1일만 잡혀, 세 출입구 모두 재현율이 오르는 80%로 정했다.
+RISK_BUSY = 80
 log = logging.getLogger(__name__)
 
 
@@ -140,10 +143,10 @@ def spans(series, threshold):
 def risk_summary(upper, capacity):
     """상위 80% 예측(배치용)으로 본 혼잡·만차 가능 구간.
 
-    중앙값 예측은 공연 피크를 낮게 잡아 혼잡을 대부분 놓친다(월별 롤링 검증에서 혼잡 출입구·날의 22%만 탐지).
-    상위 80% 예측으로 판정하면 정밀도를 유지한 채 44%를 미리 잡았다."""
+    중앙값 예측은 공연 피크를 낮게 잡아 혼잡을 대부분 놓친다(월별 롤링 검증에서 혼잡 출입구·날의 29%만 탐지).
+    상위 80% 예측이 수용 대수의 80%를 넘는 시간대로 판정하면 64%를 미리 잡았다(정밀도 66% → 57%)."""
     percent = upper / capacity * 100
-    busy, full = spans(percent, BUSY), spans(percent, FULL)
+    busy, full = spans(percent, RISK_BUSY), spans(percent, FULL)
     return {"risk_peak_percent": round(float(percent.max()), 1), "risk_busy_windows": busy, "risk_full_windows": full,
             "risk_full_at": full[0]["start"] if full else None}
 
@@ -177,7 +180,7 @@ def status():
             "history": {key: value for key, value in history.counts.items() if key not in ("lanes", "gate_throughput")},
             "lanes": lanes, "gate_throughput": history.counts.get("gate_throughput", {}),
             "operations_defaults": {gate: lane_defaults(lanes, gate, app.state.gate_totals) for gate in MAIN_GATES},
-            "capacity": engine.capacity, "thresholds": {"busy": BUSY, "full": FULL},
+            "capacity": engine.capacity, "thresholds": {"busy": BUSY, "full": FULL, "risk_busy": RISK_BUSY},
             "training_days": engine.evaluation_train_days,
             "final_training_days": engine.final_train_days,
             "final_training_start": history.dates[0].isoformat(),
@@ -469,7 +472,8 @@ def busy_detection(engine):
         for key, method in methods.items():
             if f"{method}_remaining" not in part:
                 continue
-            predicted = part[f"{method}_remaining"].to_numpy() >= limit
+            threshold = limit if key == "general" else limit / BUSY * RISK_BUSY
+            predicted = part[f"{method}_remaining"].to_numpy() >= threshold
             predicted_days = pd.Series(predicted).groupby(days).any().to_numpy()
             result[gate][key] = {"slots": classification(actual, predicted), "days": classification(actual_days, predicted_days)}
     return result
@@ -486,7 +490,7 @@ def evaluation():
             "total_hourly": engine.total_hourly, "selected": engine.selected, "recommended": engine.recommended,
             "recommended_by_horizon": {str(h): methods for h, methods in engine.recommended_by_horizon.items()},
             "sarimax": engine.sarimax, "cumulative": engine.cumulative, "congestion": engine.congestion_accuracy,
-            "capacity": engine.capacity, "thresholds": {"busy": BUSY}, "busy_detection": busy_detection(engine),
+            "capacity": engine.capacity, "thresholds": {"busy": BUSY, "risk_busy": RISK_BUSY}, "busy_detection": busy_detection(engine),
             "plan_validation": {str(h): scores for h, scores in getattr(engine, "plan_validation", {}).items()}}
 
 

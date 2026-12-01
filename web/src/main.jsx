@@ -84,7 +84,7 @@ const peakWindow = (gate, key) => gate[key]?.find(window => window.start <= gate
 // 날짜 등급: 혼잡·만차는 일반 예측, '혼잡 가능'·'만차 가능'은 상위 80% 예측(일반 예측은 공연 피크를 낮게 잡는다)이 기준을 넘는 날
 const levelClass = level => level === '만차' ? 'full' : level === '혼잡' ? 'busy' : level?.endsWith('가능') ? 'watch' : 'ok'
 const levelLabel = row => row.level === '보통' ? '보통' : `${row.worst.gate} ${row.level}${row.level.endsWith('가능') ? '' : ' 예상'}`
-const RISK_NOTE = '혼잡 가능: 일반 예측은 기준 아래지만, 공연일 피크 과소 예측을 감안한 상위 80% 예측으로는 기준을 넘는 시간대'
+const RISK_NOTE = '혼잡 가능: 일반 예측은 혼잡 기준 아래지만, 공연일·가을 주말 피크 과소 예측을 감안한 상위 80% 예측이 수용 대수의 80%를 넘는 시간대'
 // 정적 응답 파일 이름: 요청 경로와 정렬한 조건(갱신용 revision·reload 제외)을 base64url로 바꾼다.
 // 조합이 많은 요청은 일부 조건을 한 파일에 묶는다 (deploy/build_static.py와 같은 규칙).
 const STATIC_BUNDLES = { '/api/explain': ['slot'], '/api/backtest': ['gate', 'target', 'horizon'] }
@@ -777,13 +777,13 @@ function Evaluation({ status }) {
           <td>{row.f1 ?? '—'}</td><td>{(row.accuracy * 100).toFixed(1)}%</td><td>{row.peak_time_error_median_minutes}분</td></tr>)}</tbody></table></div>
     </Card>
     {scores.busy_detection && <Card title="혼잡 판정: 일반 예측 vs 상위 80% 예측"
-      detail="일반 예측은 공연일 피크를 낮게 잡습니다. 화면의 '혼잡 가능'은 상위 80% 예측으로 판정합니다. 출입구·날짜 단위는 하루 중 한 번이라도 혼잡했는지 봅니다 (1일 전 예측).">
+      detail={`일반 예측은 공연일·가을 주말 피크를 낮게 잡습니다. 화면의 '혼잡 가능'은 상위 80% 예측이 수용 대수의 ${scores.thresholds.risk_busy ?? 85}%를 넘을 때입니다. 출입구·날짜 단위는 하루 중 한 번이라도 혼잡(${scores.thresholds.busy}%)했는지 봅니다 (1일 전 예측).`}>
       <div className="table-scroll"><table><thead><tr><th>출입구</th><th>판정 기준</th><th>실제 혼잡일</th><th>미리 잡은 날</th><th>날짜 재현율</th><th>날짜 정밀도</th><th>구간 재현율</th><th>구간 정밀도</th></tr></thead>
         <tbody>{Object.entries(scores.busy_detection).flatMap(([gate, kinds]) => Object.entries(kinds).map(([kind, row]) => <tr key={gate + kind}>
-          <td>{gate}</td><td>{kind === 'upper' ? '상위 80% (혼잡 가능)' : '일반 예측 (혼잡 예상)'}</td>
+          <td>{gate}</td><td>{kind === 'upper' ? `상위 80% ≥ ${scores.thresholds.risk_busy ?? 85}% (혼잡 가능)` : `일반 예측 ≥ ${scores.thresholds.busy}% (혼잡 예상)`}</td>
           <td>{number(row.days.actual_slots)}일</td><td>{number(Math.round((row.days.recall ?? 0) * row.days.actual_slots))}일</td>
           <td>{row.days.recall ?? '—'}</td><td>{row.days.precision ?? '—'}</td><td>{row.slots.recall ?? '—'}</td><td>{row.slots.precision ?? '—'}</td></tr>))}</tbody></table></div>
-      <div className="card-footnote">2025년 4~12월 월별 롤링 검증(각 달을 그 이전 날짜로 학습)에서 주요 3개 출입구의 혼잡일 80일 중 일반 예측은 22.5%(정밀도 62%), 상위 80% 예측은 43.8%(정밀도 65%)를 미리 잡았습니다.</div>
+      <div className="card-footnote">2025년 4~12월 월별 롤링 검증(각 달을 그 이전 날짜로 학습)에서 주요 3개 출입구의 혼잡일 80일 중 일반 예측은 28.8%(정밀도 66%), 혼잡 가능 판정은 63.8%(정밀도 57%)를 미리 잡았습니다. 남2문 9~12월 혼잡일은 8일 중 1일에서 4일로 늘었습니다.</div>
     </Card>}
     <Card title="만차 시간대 판정" detail="추정 기준 수용 대수 100%를 넘은 15분 구간 · 1일 전 예측">
       <div className="table-scroll"><table><thead><tr><th>출입구</th><th>관측 구간</th><th>예측 구간</th><th>정밀도</th><th>재현율</th><th>정확도</th></tr></thead>

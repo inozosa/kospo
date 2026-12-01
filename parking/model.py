@@ -49,7 +49,7 @@ FEATURES = ["slot", "dow", "weekend", "holiday", "day_off", "next_off", "gate_id
             "month", "day_of_month", "capacity", "last_15m_remaining", "last_hour_remaining",
             "last_hour_entries", "last_hour_exits", "recent_remaining_change", *WEATHER_FEATURES,
             *[f"lag_day_{target}" for target in TARGETS], *[f"lag_week_{target}" for target in TARGETS]]
-ENGINE_VERSION = 15
+ENGINE_VERSION = 16  # 16: 티켓링크 라이브 아레나 → 남2문, 공원 전체 행사 → 세 주요 출입구 인근 관람객
 # 인력·차량 배치용 예측의 분위. 0.8이면 실제 수요가 예측 이하일 확률이 80%가 되도록 학습한다.
 PLAN_QUANTILE = 0.8
 PLAN = "plan"

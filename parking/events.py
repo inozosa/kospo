@@ -15,15 +15,28 @@ from difflib import SequenceMatcher
 import numpy as np
 import pandas as pd
 
-from .data import KST, RAW, encoding, kst
+from .data import KST, MAIN_GATES, RAW, encoding, kst
 
 WEEKDAYS = "월화수목금토일"
-# 공식 주차 안내의 '가장 가까운 입구' 첫 번째 항목
+# 공식 주차 안내의 '가장 가까운 입구' 첫 번째 항목.
+# 티켓링크 라이브 아레나는 공식 주차구역 P6(남2문)이고, 2025년 실적에서도 관람객 천 명당 일 최대 잔류가
+# 남2문 +18.6대 · 동2문 +13.7대로 남2문이 더 크게 늘었다.
 VENUE_GATE = {
-    "KSPO DOME": "북2문", "티켓링크 라이브 아레나": "동2문", "올림픽홀": "동2문",
+    "KSPO DOME": "북2문", "티켓링크 라이브 아레나": "남2문", "올림픽홀": "동2문",
     "우리금융아트홀": "남2문", "K-아트홀": "남2문", "88잔디마당": "남2문", "뮤즈라이브": "동2문",
     "88호수수변무대": "남2문", "공원 일대": None,
 }
+# 공원 전체에서 열리는 행사(축제 등)는 특정 출입구가 없다. 2025년 실적에서 세 주요 출입구 모두
+# 관람객 천 명당 +18~23대 늘었으므로 세 출입구의 인근 관람객에 모두 넣는다.
+PARK_WIDE = {"공원 일대"}
+
+
+def near_gates(venue):
+    """공연장 관람객을 '인근 공연장 관람객' 변수로 받을 출입구."""
+    if venue in PARK_WIDE:
+        return MAIN_GATES
+    gate = VENUE_GATE.get(venue)
+    return (gate,) if gate else ()
 VENUE_KEYS = (
     ("KSPO DOME", ("DOME", "체조")), ("티켓링크 라이브 아레나", ("핸드볼", "티켓링크")),
     ("올림픽홀", ("올림픽홀",)), ("우리금융아트홀", ("우리금융",)), ("K-아트홀", ("K-아트홀", "태권도")),
@@ -307,9 +320,8 @@ class EventBook:
             entry = {"count": int(row["performance_count"]), "audience": float(row["audience"]), "source": "linked",
                      "names": list(row["names"]), "gates": defaultdict(float)}
             for name in row["names"]:
-                gate = VENUE_GATE.get(self.show_venue.get(norm(name)))
-                if gate:
-                    share = self.show_audience.get(norm(name), row["audience"] / max(row["performance_count"], 1))
+                share = self.show_audience.get(norm(name), row["audience"] / max(row["performance_count"], 1))
+                for gate in near_gates(self.show_venue.get(norm(name))):
                     entry["gates"][gate] += share
             records[stamp] = entry
         if not self.calendar.empty:
@@ -327,8 +339,8 @@ class EventBook:
                     entry["count"] += 1
                     entry["audience"] += item.audience
                     entry["names"].append(item.name)
-                    if item.gate:
-                        entry["gates"][item.gate] += item.audience
+                    for gate in near_gates(item.venue):
+                        entry["gates"][gate] += item.audience
         if not records:
             return pd.DataFrame(columns=["count", "audience", "source", "names", "gates"])
         frame = pd.DataFrame.from_dict(records, orient="index").sort_index()
@@ -356,8 +368,8 @@ class EventBook:
                         row = span_hours[hour]
                         row["count"] += 1
                         row["audience"] += item.audience
-                        if item.gate:
-                            row["gates"][item.gate] += item.audience
+                        for gate in near_gates(item.venue):
+                            row["gates"][gate] += item.audience
                 hourly = pd.DataFrame.from_dict(span_hours, orient="index")
         table = hourly.reindex(hours)
         count = table["count"].fillna(0).to_numpy(dtype=float)

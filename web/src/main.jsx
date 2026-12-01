@@ -27,8 +27,12 @@ const SUBTITLES = {
   uploads: '새 공연 일정과 입출차 기록을 등록하면 예측에 반영됩니다.',
   data: '주차·공연·날씨 데이터의 출처와 범위를 확인하세요.',
 }
-// 배포판(정적): 실제 데이터로 미리 계산한 API 응답을 static-api/에서 읽는다. 재계산·등록은 로컬 실행판에서만 한다.
+// 배포판: 실제 데이터로 미리 계산한 API 응답을 static-api/에 둔다. LIVE_API면 먼저 온라인 서버(/api)에 묻고,
+// 서버가 응답하지 않을 때부터 미리 계산한 결과를 쓴다(offline). 재계산·등록은 서버가 있을 때만 된다.
 const STATIC = import.meta.env.VITE_STATIC === '1'
+const LIVE_API = import.meta.env.VITE_LIVE_API === '1'
+let apiDown = false
+const offline = () => STATIC && (!LIVE_API || apiDown)
 const STATIC_NOW = import.meta.env.VITE_STATIC_NOW || ''
 const listEnv = value => (value || '').split(',').filter(Boolean)
 const STATIC_DATES = listEnv(import.meta.env.VITE_STATIC_DATES)
@@ -50,7 +54,7 @@ const staticToday = () => {
   const day = realDay()
   return day < STATIC_ISSUED ? STATIC_ISSUED : day > STATIC_LAST ? STATIC_LAST : day
 }
-const isoDay = () => STATIC ? staticToday() : realDay()
+const isoDay = () => offline() ? staticToday() : realDay()
 const addDay = (date, offset) => {
   const result = new Date(date + 'T00:00:00Z')
   result.setUTCDate(result.getUTCDate() + offset)
@@ -68,7 +72,7 @@ const slotAt = timestamp => {
   const [hour, minute] = time(timestamp).split(':').map(Number)
   return hour * 4 + Math.floor(minute / 15)
 }
-const seoulStamp = () => STATIC && staticToday() !== realDay() ? `${staticToday()}T00:00:00+09:00` : new Intl.DateTimeFormat('sv-SE', {
+const seoulStamp = () => offline() && staticToday() !== realDay() ? `${staticToday()}T00:00:00+09:00` : new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
 }).format(new Date()).replace(' ', 'T') + ':00+09:00'
 const workDate = day => `${Number(day.slice(5, 7))}월 ${Number(day.slice(8))}일 (${weekdayName(day)})`
@@ -105,21 +109,44 @@ async function staticRequest(url, signal) {
   if (value == null) throw new Error(STATIC_MISSING)
   return value
 }
-const apiHref = url => STATIC ? staticTarget(url).file + '.csv' : url
+const apiHref = url => offline() ? staticTarget(url).file + '.csv' : url
 
-async function request(url, signal, body, method = 'POST') {
-  if (STATIC) {
-    if (body) throw new Error(STATIC_NOTICE)
-    return staticRequest(url, signal)
-  }
+async function serverRequest(url, signal, body, method) {
   const res = await fetch(url, body
     ? { signal, method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
     : { signal })
-  const data = await res.json()
-  if (!res.ok) throw new Error(Array.isArray(data.detail)
+  const data = await res.json().catch(() => null)
+  if (res.ok && data) return data
+  const error = new Error(Array.isArray(data?.detail)
     ? data.detail.map(item => item.msg.replace('Value error, ', '')).join(' ')
-    : data.detail || '서버 응답을 확인할 수 없습니다.')
-  return data
+    : data?.detail || '서버 응답을 확인할 수 없습니다.')
+  error.unreachable = !data || res.status >= 500
+  throw error
+}
+
+async function request(url, signal, body, method = 'POST') {
+  if (offline()) {
+    if (body) throw new Error(STATIC_NOTICE)
+    return staticRequest(url, signal)
+  }
+  if (!STATIC) return serverRequest(url, signal, body, method)
+  // 연결판: 서버가 응답하지 않으면(연결 실패·서버 오류·60초 초과) 이후로는 미리 계산한 결과를 쓴다.
+  const attempt = new AbortController()
+  const stop = () => attempt.abort()
+  signal?.addEventListener('abort', stop)
+  const timer = setTimeout(stop, 60_000)
+  try {
+    return await serverRequest(url, attempt.signal, body, method)
+  } catch (error) {
+    if (signal?.aborted || !(error.unreachable || error.name === 'AbortError' || error instanceof TypeError)) throw error
+    apiDown = true
+    window.dispatchEvent(new Event('api-fallback'))
+    if (body) throw new Error(STATIC_NOTICE)
+    return staticRequest(url, signal)
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', stop)
+  }
 }
 
 function useRequest(url) {
@@ -161,7 +188,7 @@ function Input({ label, children }) {
 
 // 배포판에서는 미리 계산한 날짜만 고를 수 있다.
 function DateField({ value, set, options = STATIC_DATES, label }) {
-  if (STATIC && options.length) {
+  if (offline() && options.length) {
     return <select aria-label={label} value={options.includes(value) ? value : ''} onChange={event => set(event.target.value)}>
       {!options.includes(value) && <option value="" disabled>{value}</option>}
       {options.map(day => <option key={day} value={day}>{day} ({weekdayName(day)})</option>)}
@@ -381,7 +408,7 @@ function Overview({ status, day, navigate }) {
   const thresholds = status.thresholds
   const forecast = useRequest('/api/forecast?' + params({ day, interval: '60', revision: status.data_revision }))
   const isToday = day === status.today
-  const live = useLive(isToday && !STATIC)
+  const live = useLive(isToday && !offline())
   const data = forecast.data
   const after = isToday ? seoulStamp() : null
   const gates = data?.by_gate.filter(row => status.main_gates.includes(row.gate)) ?? []
@@ -404,7 +431,7 @@ function Overview({ status, day, navigate }) {
           <p>{focus.action}</p>
           <button className="primary focus-action" onClick={() => navigate('operations')}>자동 배치안 보기 <ArrowRight size={17} /></button>
         </section>
-        {isToday && !STATIC ? <Card title="현재 주차 현황" extra="live-brief"
+        {isToday && !offline() ? <Card title="현재 주차 현황" extra="live-brief"
           action={<Radio size={20} className="live-icon" aria-hidden="true" />}>
           <div className="live-body">
             <div className="live-number">{live?.available ? <>{number(live.total)}<small>대</small></> : '—'}</div>
@@ -431,7 +458,7 @@ function Overview({ status, day, navigate }) {
           <EventSchedule events={data.events} after={after} />
         </Card>
       </div>
-      {isToday && !STATIC && <Disclosure title="앞으로 2시간의 주차대수 상세" lazy><ShortTerm live={live} thresholds={thresholds} /></Disclosure>}
+      {isToday && !offline() && <Disclosure title="앞으로 2시간의 주차대수 상세" lazy><ShortTerm live={live} thresholds={thresholds} /></Disclosure>}
     </>}
     {forecast.loading && !data && <p className="empty" role="status">예측을 불러오는 중…</p>}
   </>
@@ -480,7 +507,7 @@ function useLive(enabled = true) {
       if (!controller.signal.aborted) setLive({ available: false })
     })
     refresh()
-    const timer = STATIC ? null : setInterval(refresh, 60_000)
+    const timer = offline() ? null : setInterval(refresh, 60_000)
     return () => { controller.abort(); if (timer) clearInterval(timer) }
   }, [enabled])
   return live
@@ -744,7 +771,7 @@ function MethodTable({ rows }) {
 }
 
 function Backtest({ dates: allDates, status }) {
-  const dates = STATIC && STATIC_BACKTEST.length ? allDates.filter(value => STATIC_BACKTEST.includes(value)) : allDates
+  const dates = offline() && STATIC_BACKTEST.length ? allDates.filter(value => STATIC_BACKTEST.includes(value)) : allDates
   const [day, setDay] = useState(dates.at(-1))
   const [gate, setGate] = useState('all')
   const [target, setTarget] = useState('remaining')
@@ -1327,7 +1354,7 @@ function StaffUpdates({ applied, openDate }) {
   }
   const sendHistory = async event => {
     event.preventDefault()
-    if (STATIC) { setUpload({ error: STATIC_NOTICE }); return }
+    if (offline()) { setUpload({ error: STATIC_NOTICE }); return }
     if (!file) return
     const form = event.currentTarget
     setUpload({ sending: true })
@@ -1392,13 +1419,19 @@ function App() {
   const [settings, setSettings] = useState(() => {
     const supplied = new URLSearchParams(location.search).get('date')
     const date = supplied && /^\d{4}-\d{2}-\d{2}$/.test(supplied) && !Number.isNaN(Date.parse(supplied))
-      && addDay(supplied, 0) === supplied && (!STATIC || STATIC_DATES.includes(supplied)) ? supplied : isoDay()
+      && addDay(supplied, 0) === supplied && (!offline() || STATIC_DATES.includes(supplied)) ? supplied : isoDay()
     return { date, days: 1, interval: '30', gate: 'all', method: 'recommended' }
   })
   const [revision, setRevision] = useState(0)
+  const [, setFallback] = useState(false)
+  useEffect(() => {  // 온라인 서버가 응답하지 않아 미리 계산한 결과로 바뀌면 화면을 다시 그린다.
+    const switched = () => setFallback(true)
+    window.addEventListener('api-fallback', switched)
+    return () => window.removeEventListener('api-fallback', switched)
+  }, [])
   const status = useRequest('/api/status?' + params({ revision }))
   useEffect(() => {
-    if (STATIC) return
+    if (offline()) return
     const controller = new AbortController()
     const start = () => request('/api/staff-data/revision', controller.signal).then(data => setRevision(data.revision)).catch(() => {})
     const timer = setInterval(start, 10_000)
@@ -1441,8 +1474,8 @@ function App() {
             ? <DateField label="작업 기준일" value={settings.date} set={date => change({ date })} />
             : <><CalendarDays size={17} aria-hidden="true" /><span>{view === 'forecast' ? workDate(settings.date) : status.data?.today || settings.date}</span></>}</div>
         </header>
-        {STATIC && <Notice>배포판 · 예측은 2025년 실제 입출차 기록과 공연·날씨 자료로 {workDate(STATIC_ISSUED)} {time(STATIC_NOW)}에 발행해 {workDate(STATIC_LAST)}까지 미리 계산한 값입니다.
-          실시간 주차 합계, 조건을 바꾼 재계산, 자료 등록은 <a className="source-link" href="https://github.com/inozosa/kospo#실행" target="_blank" rel="noreferrer">로컬 실행판</a>에서 이용할 수 있습니다.</Notice>}
+        {offline() && <Notice>{LIVE_API ? '온라인 서버가 응답하지 않아 미리 계산한 결과를 보여줍니다. ' : '배포판 · '}예측은 2025년 실제 입출차 기록과 공연·날씨 자료로 {workDate(STATIC_ISSUED)} {time(STATIC_NOW)}에 발행해 {workDate(STATIC_LAST)}까지 미리 계산한 값입니다.
+          실시간 주차 합계, 조건을 바꾼 재계산, 자료 등록은 {LIVE_API ? '잠시 뒤 새로고침하거나 ' : ''}<a className="source-link" href="https://github.com/inozosa/kospo#실행" target="_blank" rel="noreferrer">로컬 실행판</a>에서 이용할 수 있습니다.</Notice>}
         {status.error && <Notice danger>{status.error}</Notice>}
         {status.loading && <p className="empty" role="status">운영 데이터를 불러오는 중…</p>}
         {status.data && <>

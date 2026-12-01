@@ -5,7 +5,7 @@
 
 > 입출차와 공연 자료는 **한국체육산업개발 공개데이터**다. 날씨 비교에는 서울 기상 관측을, 예측에는 Open-Meteo가 제공하는 GFS 예보를 사용한다. [공식 공고](https://www.ksponco.or.kr/board.es?act=view&bid=0001&list_no=85684&mid=a50301000000)는 기관 개방 데이터 1종 이상과 타 기관 데이터의 공동 활용을 허용한다.
 
-**배포판: https://kospo-parking.vercel.app** · 2025년 실제 입출차와 공연·날씨 자료로 미리 계산한 읽기 전용 화면 ([배포판 만들기](#배포판-vercel)) · [다른 컴퓨터에서 실행하기](#실행)
+**온라인: https://kospo-parking.vercel.app** · 온라인 서버(Cloud Run)에 연결돼 재계산까지 동작하고, 서버가 응답하지 않으면 미리 계산한 결과로 전환 ([온라인 배포](#온라인-배포-vercel--cloud-run)) · [다른 컴퓨터에서 실행하기](#실행)
 
 ## 기획안 대비 구현 현황
 
@@ -97,21 +97,29 @@ createdb -h 127.0.0.1 -U postgres kospo
 pg_restore --no-owner --no-privileges -h 127.0.0.1 -U postgres -d kospo data/processed/parking-postgresql.dump
 ```
 
-### 배포판 (Vercel)
+### 온라인 배포 (Vercel + Cloud Run)
 
-[배포판](https://kospo-parking.vercel.app)은 서버 없이 정적 파일만 올린 읽기 전용 화면이다. 실제 API를 프로세스 안에서 띄워 정해 둔 날짜와 조건의 응답을 미리 받아 둔다.
+[https://kospo-parking.vercel.app](https://kospo-parking.vercel.app)은 화면(Vercel)과 온라인 서버(Google Cloud Run)로 나뉜다. Vercel이 `/api` 요청을 Cloud Run 서버로 넘기므로 링크에서 예측 조회, 인력 배치·출차 유도 재계산, 실시간 주차 합계까지 동작한다. Cloud Run 서버 주소로 바로 들어가도 같은 화면이 열린다.
 
-- 포함 범위: 생성일부터 75일과 2025-11-22의 예측·배치안·출차 유도·요인 분석, 예측 검증(평가 마지막 14일과 2025-11-22), 관측·예측 보고서와 CSV. 생성일과 2025-11-22는 출입구·시간 단위·예측 방식 조합을 모두 넣었고, 나머지 날은 화면 기본 조건을 넣었다.
-- 화면의 현재 날짜와 시각은 접속한 실제 시각을 따른다(미리 계산한 범위를 벗어나면 가장 가까운 끝 날짜). 예측값은 생성 시각에 발행한 값이며 화면에 발행 시각이 표시된다. 실시간 주차 합계, 조건을 바꾼 재계산, 인원 저장, 자료 등록은 로컬 실행판에서만 된다.
-- 백엔드는 Python 패키지만 약 600MB이고 실행 중 메모리를 약 400MB 써서 Vercel 서버리스 함수 용량을 넘는다. Hugging Face Docker Space는 무료 CPU에서도 PRO 구독이 필요해 정적 배포를 택했다.
+- **서버**: Cloud Run `kospo-parking` (프로젝트 `kospo-parking-1201`, 도쿄 asia-northeast1). 메모리 2GiB, vCPU 2, 최대 2대, 항상 켜 두지 않음. 프로젝트에 월 1만 원 예산 알림(50·90·100%)을 걸었다.
+- **첫 접속**: 접속이 없으면 서버가 꺼졌다가 다시 켜진다. 모델을 불러오느라 첫 응답에 25초 정도 걸린다.
+- **서버가 없는 경우**: 화면에는 실제 서버로 미리 계산한 결과(생성일부터 75일과 2025-11-22)가 함께 들어 있다. 서버가 응답하지 않으면(연결 실패, 5xx, 60초 초과) 그 접속 동안 미리 계산한 결과로 바꾸고 안내를 띄운다. 이때는 재계산·등록이 되지 않는다.
+- **서버의 제약**: 담당자가 등록한 공연·인원·입출차 기록은 서버가 다시 켜지면 사라진다(디스크가 메모리에 있다). 요청이 없을 때는 CPU가 멈춰 1분마다 실시간 합계를 쌓는 작업과 업로드 후 재학습이 이어지지 않는다. 남기려면 PostgreSQL(`PARKING_DATABASE_URL`)을 붙이고 CPU 상시 할당을 켜야 한다.
+- 백엔드는 Python 패키지만 약 600MB라 Vercel 서버리스 함수에는 올리지 않는다. Hugging Face Docker Space는 무료 CPU에서도 PRO 구독이 필요해 쓰지 않았다.
+
+다시 배포하는 순서 (gcloud 로그인 후, 학습·집계를 마친 상태에서):
 
 ```powershell
+.\.venv\Scripts\python.exe deploy\stage_server.py deploy\server-build --engine data\processed\engine-<학습한 엔진>.pkl
+gcloud run deploy kospo-parking --source deploy\server-build --project=kospo-parking-1201 --region=asia-northeast1 `
+  --allow-unauthenticated --memory=2Gi --cpu=2 --concurrency=8 --min-instances=0 --max-instances=2 --timeout=300 --cpu-boost
 .\.venv\Scripts\python.exe -m pip install httpx
-.\.venv\Scripts\python.exe deploy\build_static.py --engine data\processed\engine-<학습한 엔진>.pkl
+.\.venv\Scripts\python.exe deploy\build_static.py --engine data\processed\engine-<학습한 엔진>.pkl --api <Cloud Run 서비스 URL>
 npx vercel deploy deploy/site --prod --yes --project kospo-parking
 ```
 
-`build_static.py`는 `PARKING_ENGINE_FILE`로 학습해 둔 엔진을 바로 불러온다. 이 설정은 원본 파일의 수정 시각이 바뀐 다른 서버에서 다시 학습하지 않고 서비스할 때도 쓸 수 있다.
+- `stage_server.py`는 서버용 화면을 빌드하고 코드·자료·엔진을 모은다. 엔진은 다시 저장해 이 PC의 폴더 경로를 빼 둔다(Windows에서 만든 경로 객체는 리눅스에서 열리지 않는다). 컨테이너는 `PARKING_ENGINE_FILE`로 이 엔진을 바로 불러온다. 원본 파일의 수정 시각이 바뀐 서버에서는 캐시 키가 달라져 처음부터 다시 학습하게 되기 때문이다.
+- `build_static.py`는 실제 API를 프로세스 안에서 띄워 미리 계산한 결과를 만들고, `--api`를 주면 `/api`를 그 서버로 넘기는 `vercel.json`을 함께 만든다. 생성일부터 75일만 들어 있으므로 그 뒤에도 쓰려면 다시 생성한다.
 
 ## 모델
 

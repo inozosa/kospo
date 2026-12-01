@@ -1,7 +1,8 @@
 """Vercel 배포판(읽기 전용) 생성.
 
 실제 API를 프로세스 안에서 띄우고, 화면이 요청하는 결과를 정해 둔 날짜·조건으로 미리 받아 정적 파일로 저장한다.
-python deploy/build_static.py [--engine data/processed/engine-xxxx.pkl] [--out deploy/site]
+python deploy/build_static.py [--engine data/processed/engine-xxxx.pkl] [--out deploy/site] [--api https://서버주소]
+--api를 주면 Vercel이 /api 요청을 그 온라인 서버로 넘기고, 서버가 응답하지 않을 때만 미리 계산한 결과를 쓴다.
 결과 폴더를 그대로 Vercel에 올린다: npx vercel deploy deploy/site --prod
 요청 → 파일 이름 규칙은 web/src/main.jsx의 staticTarget과 같다.
 """
@@ -84,6 +85,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / "deploy" / "site")
+    parser.add_argument("--api", help="온라인 서버 주소 (예: Cloud Run 서비스 URL)")
     args = parser.parse_args()
     engine = args.engine or max((ROOT / "data" / "processed").glob("engine-*.pkl"), key=lambda path: path.stat().st_mtime)
     os.environ["PARKING_ENGINE_FILE"] = str(engine)
@@ -159,7 +161,8 @@ def main():
         snap.flush()
 
     env = {"VITE_STATIC": "1", "VITE_STATIC_NOW": now.isoformat(), "VITE_STATIC_DATES": ",".join(all_dates),
-           "VITE_STATIC_BACKTEST": ",".join(backtest_days), "VITE_STATIC_REPORT_DATES": ",".join(report_dates)}
+           "VITE_STATIC_BACKTEST": ",".join(backtest_days), "VITE_STATIC_REPORT_DATES": ",".join(report_dates),
+           "VITE_LIVE_API": "1" if args.api else ""}
     build_env = {**os.environ, **env}
     staged = out.with_name(out.name + "-build")
     npm = "npm.cmd" if os.name == "nt" else "npm"
@@ -167,9 +170,10 @@ def main():
                    check=True, env=build_env)
     shutil.copytree(staged, out, dirs_exist_ok=True)
     shutil.rmtree(staged)
-    (out / "vercel.json").write_text(json.dumps({
-        "headers": [{"source": "/static-api/(.*)", "headers": [{"key": "Cache-Control", "value": "public, max-age=3600"}]}],
-    }, indent=1), encoding="utf-8")
+    config = {"headers": [{"source": "/static-api/(.*)", "headers": [{"key": "Cache-Control", "value": "public, max-age=3600"}]}]}
+    if args.api:
+        config["rewrites"] = [{"source": "/api/:path*", "destination": args.api.rstrip("/") + "/api/:path*"}]
+    (out / "vercel.json").write_text(json.dumps(config, indent=1), encoding="utf-8")
     files = [path for path in out.rglob("*") if path.is_file()]
     size = sum(path.stat().st_size for path in files)
     print(f"{out} · 응답 {snap.count}개 (없는 조합 {snap.missing}) · 파일 {len(files)}개 · {size / 1e6:.1f}MB · "

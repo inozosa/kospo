@@ -46,6 +46,8 @@ def main():
     # 엔진을 다시 저장해 이 PC의 폴더 경로(context)를 빼 둔다. 그대로 복사하면 리눅스 서버에서 열리지 않는다.
     with engine.open("rb") as stream:
         loaded = pickle.load(stream)
+    # 전역 SHAP 중요도를 미리 계산해 넣는다 (서버에서 처음 계산하면 화면의 60초 응답 한도를 넘는다).
+    loaded.precompute_importance()
     target = out / "data" / "processed" / "engine.pkl"
     with target.open("wb") as stream:
         pickle.dump(loaded, stream, protocol=pickle.HIGHEST_PROTOCOL)

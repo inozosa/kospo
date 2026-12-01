@@ -26,6 +26,7 @@ SLOTS_PER_DAY = 288
 LAGS = (15, 30, 60)
 MIN_DENSE_DAYS = 4
 MIN_DENSE_SLOTS = 144
+MIN_SELECTION_TRAIN = 5  # 이동 검증에서 첫 예측일 전에 확보할 최소 학습일
 EARLY_PROFILE = "historical_gate_pattern"
 LIVE_PROFILE = "live_pattern"
 ARCHIVE = RAW / "live_three_gate_archive.csv"
@@ -171,6 +172,25 @@ def score(predicted, actual):
             "wape_accuracy_percent": round(100 * (1 - float(np.abs(error).sum()) / total), 2) if total else None}
 
 
+def rolling_selection(series, actuals, days, minutes, calendar, by_day):
+    """테스트 전 날짜를 하루씩 앞으로 옮기며(그 전날까지로 학습) 예측해 방식을 고른다.
+
+    고정 검증 3일만으로 고르면 그 며칠의 특성에 좌우된다(2026-11 검증에서 고른 방식이 테스트에서 가장 부정확했다)."""
+    predicted, observed = {}, []
+    for i in range(MIN_SELECTION_TRAIN, len(days)):
+        train_x, train_y = cases(series, actuals, days[:i], minutes, calendar, by_day=by_day)
+        day_x, day_y = cases(series, actuals, days[i:i + 1], minutes, calendar, by_day=by_day)
+        if not len(train_y) or not len(day_y):
+            continue
+        for name, values in predictions(day_x, fit_models(train_x, train_y)).items():
+            predicted.setdefault(name, []).append(values)
+        observed.append(day_y)
+    if not observed:
+        raise ValueError("방식 선택에 쓸 이동 검증 구간이 없습니다.")
+    actual = np.concatenate(observed)
+    return {name: score(np.concatenate(values), actual) for name, values in predicted.items()}
+
+
 def train(path=ARCHIVE, output=MODEL, report=REPORT, history=None,
           source="https://github.com/wkqhd5095/kspo-parking-logger"):
     raw = pd.read_csv(path, encoding="utf-8-sig")
@@ -190,15 +210,12 @@ def train(path=ARCHIVE, output=MODEL, report=REPORT, history=None,
     calendar = holidays()
     historical = historical_gate_profile(history, calendar) if history is not None and history.dates[-1] < days[0] else None
     by_day = profiles_by_day(series, days, calendar, historical)
-    frozen_profile = profile(series.loc[series.index.date < validation[0]], calendar)
     test_profile = profile(series.loc[series.index.date < test[0]], calendar)
     serving_profile = profile(series, calendar)
+    selection_days = training + validation
     details, final_models = {}, {}
     for h in HORIZONS:
-        train_x, train_y = cases(series, actuals, training, h, calendar, by_day=by_day)
-        models = fit_models(train_x, train_y)
-        val_x, val_y = cases(series, actuals, validation, h, calendar, frozen_profile)
-        val_scores = {name: score(p, val_y) for name, p in predictions(val_x, models).items()}
+        val_scores = rolling_selection(series, actuals, selection_days, h, calendar, by_day)
         selected = min(val_scores, key=lambda name: val_scores[name]["mae"])
         final_x, final_y = cases(series, actuals, training + validation, h, calendar, by_day=by_day)
         refit = fit_models(final_x, final_y)
@@ -213,6 +230,9 @@ def train(path=ARCHIVE, output=MODEL, report=REPORT, history=None,
                "serving_fit": {"raw_start": timestamps.min().date().isoformat(), "raw_end": timestamps.max().date().isoformat(),
                                "dense_days": len(days), "historical_profile_days": len(history.dates) if historical is not None else 0},
                "partition": {key: {"count": len(values), "start": str(values[0]), "end": str(values[-1])} for key, values in dates.items()},
+               "selection": {"method": "expanding_window", "min_training_days": MIN_SELECTION_TRAIN,
+                             "count": len(selection_days) - MIN_SELECTION_TRAIN,
+                             "start": str(selection_days[MIN_SELECTION_TRAIN]), "end": str(selection_days[-1])},
                "horizons": details}
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(".part")

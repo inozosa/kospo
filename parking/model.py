@@ -193,6 +193,8 @@ class Engine:
             fitted = {method: self._fit(method, full_x, full_y[target], target) for method in set(methods.values())}
             self.models[target] = {h: fitted[method][h] for h, method in methods.items()}
             self.plan_models[target] = self._fit(PLAN, full_x, full_y[target], target)
+        log("전역 SHAP 중요도 계산")
+        self.precompute_importance()
 
     def _fit(self, method, x, y, target):
         """1일 전·7일 전 발행을 함께 학습한 모델 (발행 간격은 lead_days 입력). 반환값은 {발행 간격: 모델}."""
@@ -482,6 +484,12 @@ class Engine:
             self.importance[target] = [{"label": label, "value": round(value, 3)}
                                        for label, value in sorted(grouped.items(), key=lambda pair: -pair[1])]
         return self.importance[target]
+
+    def precompute_importance(self):
+        """엔진 파일에 전역 SHAP 중요도를 담아 둔다. 서버(vCPU 2)에서 처음 계산하면 대상별 40~100초가 걸려
+        화면의 60초 응답 한도를 넘고, 그 접속은 미리 계산한 결과로 전환된다."""
+        for target in TARGETS:
+            self.global_importance(target)
 
     def _contributions(self, target, frame, lead=1):
         horizon = 1 if lead <= 1 else 7

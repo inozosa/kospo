@@ -118,7 +118,7 @@ gcloud run deploy kospo-parking --source deploy\server-build --project=kospo-par
 npx vercel deploy deploy/site --prod --yes --project kospo-parking
 ```
 
-- `stage_server.py`는 서버용 화면을 빌드하고 코드·자료·엔진을 모은다. 엔진은 다시 저장해 이 PC의 폴더 경로를 빼 둔다(Windows에서 만든 경로 객체는 리눅스에서 열리지 않는다). 컨테이너는 `PARKING_ENGINE_FILE`로 이 엔진을 바로 불러온다. 원본 파일의 수정 시각이 바뀐 서버에서는 캐시 키가 달라져 처음부터 다시 학습하게 되기 때문이다.
+- `stage_server.py`는 서버용 화면을 빌드하고 코드·자료·엔진을 모은다. 전역 SHAP 중요도는 엔진에 미리 계산해 넣는다(서버에서 처음 계산하면 대상별 40~100초가 걸려 화면의 60초 응답 한도를 넘는다). 엔진은 다시 저장해 이 PC의 폴더 경로를 빼 둔다(Windows에서 만든 경로 객체는 리눅스에서 열리지 않는다). 컨테이너는 `PARKING_ENGINE_FILE`로 이 엔진을 바로 불러온다. 원본 파일의 수정 시각이 바뀐 서버에서는 캐시 키가 달라져 처음부터 다시 학습하게 되기 때문이다.
 - `build_static.py`는 실제 API를 프로세스 안에서 띄워 미리 계산한 결과를 만들고, `--api`를 주면 `/api`를 그 서버로 넘기는 `vercel.json`을 함께 만든다. 생성일부터 75일만 들어 있으므로 그 뒤에도 쓰려면 다시 생성한다.
 
 ## 모델
@@ -145,7 +145,7 @@ npx vercel deploy deploy/site --prod --yes --project kospo-parking
 ### 공식 실시간 주차 합계 예측
 
 - 운영 현황에서 동2·남2·북2문 합계를 30·60·120분 앞서 예측한다. 예상 점유율은 [공식 사이트](https://www.ksponco.or.kr/online/main/parking.do)의 기준 2,200대로 나눈다.
-- [공개 실시간 로그](https://github.com/wkqhd5095/kspo-parking-logger)의 관측 시각과 세 출입구 합계로 학습한다. 직전 실측 유지, 시간대별 중앙값 변화, Ridge, LightGBM의 검증 오차를 비교하고, 선택한 방식을 날짜가 겹치지 않는 테스트 구간에서 채점한다.
+- [공개 실시간 로그](https://github.com/wkqhd5095/kspo-parking-logger)의 관측 시각과 세 출입구 합계로 학습한다. 직전 실측 유지, 시간대별 중앙값 변화, Ridge, LightGBM을 테스트 전 날짜에서 하루씩 앞으로 옮기며(그 전날까지로 학습, 첫 5일 제외) 예측해 오차가 가장 작은 방식을 고르고, 날짜가 겹치지 않는 테스트 구간에서 채점한다. 고정 검증 3일로 고르던 이전 방식은 그 며칠에 좌우됐다.
 - 초기 날짜는 2025년 세 출입구 입출차에서 학습한 시간대별 변화량을 당시 마지막 실측에 더한다. 이전 실시간 기록 중 하루 12시간 이상 확보된 날이 4일이 되면 그 시점까지의 실시간 패턴을 쓴다. 운영 모델은 평가가 끝난 뒤 확보한 전체 실시간 기간에 다시 맞춘다.
 - 5분 단위 예측에는 기준 시각까지 확인한 관측값만 사용한다. 목표 시각 전후 2분에서 가장 가까운 실측을 정답으로 사용한다. 원본 정리본은 `data/raw/live_three_gate_archive.csv`, 세부 점수는 `data/processed/three_gate_short_term_evaluation.json`에 저장한다. 정리본을 다시 쓰려면 `python -m parking.aggregate --reuse`를 실행한다.
 - 앱과 PostgreSQL을 실행하면 매분 공식 실측을 수집하고, 5분마다 우리 예측과 공개된 공식 예측을 대상 시각별로 저장한다. 30·60·120분 사이의 공식 대상 시각에는 우리 예측을 선형 보간한다. 보고서의 공식 비교는 동일 대상 시각과 발행 시각을 공유하는 기록만 쓰며, 공식 점유율은 대수로 환산한다.
